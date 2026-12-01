@@ -1,0 +1,6 @@
+{
+  "name": "Retail Quote AI — Computer Sales & GST Quotation Assistant",
+  "description": "Dataset-driven agentic AI sales advisor and GST quotation assistant for Indian computer retail stores with PIN-protected admin inventory setup.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
