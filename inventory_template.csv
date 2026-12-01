@@ -1,1 +1,4 @@
 item_id,category,model_name,specs,buy_price,margin_percent,stock_status
+LAP-01,Laptop,Lenovo IdeaPad Slim 3,Intel Core i5 12th Gen / 16GB RAM / 512GB SSD,42000,8,In Stock
+LAP-02,Laptop,ASUS TUF Gaming F15,Core i5 12th Gen / RTX 3050 / 16GB / 512GB SSD,58000,7,2-Day Order
+ACC-01,Accessory,Logitech M235 Wireless Mouse,2.4GHz Wireless / 12-Month Battery,650,25,In Stock

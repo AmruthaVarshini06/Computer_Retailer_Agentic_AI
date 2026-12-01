@@ -28,7 +28,7 @@ import type {
 } from "./src/shared/types.ts";
 
 const PORT = 3000;
-const MODEL_NAME = "gemini-2.5-flash";
+const MODEL_NAME = "gemini-3.8-flash";
 const ADMIN_PIN = process.env.ADMIN_PIN?.trim() || "1234";
 
 const QUOTES_DIR = path.resolve(process.cwd(), "quotes");

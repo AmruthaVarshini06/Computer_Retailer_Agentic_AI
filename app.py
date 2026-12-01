@@ -25,11 +25,14 @@ import gradio as gr
 import pandas as pd
 from google import genai
 from google.genai import types
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # ---------------------------------------------------------------------------
 # Configuration & Constants
 # ---------------------------------------------------------------------------
-MODEL_NAME = "gemini-2.5-flash"
+MODEL_NAME = "gemini-3.8-flash"
 ADMIN_PIN = os.environ.get("ADMIN_PIN", "1234")
 
 REQUIRED_COLUMNS = {
@@ -802,6 +805,7 @@ def create_app() -> gr.Blocks:
                         chatbot = gr.Chatbot(
                             label="Sales & Hardware Advisor",
                             type="messages",
+                            allow_tags=False,
                             height=460,
                         )
                         with gr.Row():
@@ -984,4 +988,4 @@ def create_app() -> gr.Blocks:
 
 if __name__ == "__main__":
     app = create_app()
-    app.launch(share=True)
+    app.launch(share=False)
