@@ -5,7 +5,7 @@ import path from "node:path";
 import express from "express";
 import multer from "multer";
 import * as XLSX from "xlsx";
-import { FunctionDeclaration, GoogleGenAI, Type, type Content, type Part } from "@google/genai";
+import { type FunctionDeclaration, GoogleGenAI, Type, type Content, type Part } from "@google/genai";
 import {
   buildQuotationMarkdown,
   calculatePriceWithTax,
