@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AdminSetupTab } from "./components/AdminSetupTab.tsx";
 import { CustomerAdvisorTab } from "./components/CustomerAdvisorTab.tsx";
 import type { PublicStoreStatus } from "./shared/types.ts";
@@ -21,18 +21,33 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("customer");
   const [storeStatus, setStoreStatus] =
     useState<PublicStoreStatus>(INITIAL_STATUS);
+  const dismissedQuoteIdRef = useRef<string | null>(null);
 
-  const refreshPublicStore = useCallback(async () => {
-    try {
-      const res = await fetch("/api/store/public");
-      if (res.ok) {
-        const data = (await res.json()) as PublicStoreStatus;
-        setStoreStatus(data);
+  const refreshPublicStore = useCallback(
+    async (shouldApply?: () => boolean) => {
+      try {
+        const res = await fetch("/api/store/public");
+        if (res.ok) {
+          const data = (await res.json()) as PublicStoreStatus;
+          if (shouldApply && !shouldApply()) return;
+          const latestQuote =
+            data.latestQuote?.quoteId === dismissedQuoteIdRef.current
+              ? null
+              : data.latestQuote;
+          if (
+            latestQuote &&
+            latestQuote.quoteId !== dismissedQuoteIdRef.current
+          ) {
+            dismissedQuoteIdRef.current = null;
+          }
+          setStoreStatus({ ...data, latestQuote });
+        }
+      } catch {
+        // Retain last known public store state if transient fetch fails
       }
-    } catch {
-      // Retain last known public store state if transient fetch fails
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
     void refreshPublicStore();
@@ -45,6 +60,12 @@ export default function App() {
     window.requestAnimationFrame(() => {
       document.getElementById(sectionId)?.scrollIntoView({ behavior: "smooth" });
     });
+  }
+
+  function handleNewChat() {
+    const quoteId = storeStatus.latestQuote?.quoteId;
+    if (quoteId) dismissedQuoteIdRef.current = quoteId;
+    setStoreStatus((prev) => ({ ...prev, latestQuote: null }));
   }
 
   return (
@@ -139,9 +160,12 @@ export default function App() {
           <CustomerAdvisorTab
             storeStatus={storeStatus}
             onQuoteUpdated={refreshPublicStore}
-            onQuotePaid={(updated) =>
-              setStoreStatus((prev) => ({ ...prev, latestQuote: updated }))
-            }
+            onQuotePaid={(updated) => {
+              if (dismissedQuoteIdRef.current !== updated.quoteId) {
+                setStoreStatus((prev) => ({ ...prev, latestQuote: updated }));
+              }
+            }}
+            onNewChat={handleNewChat}
             onOpenAdmin={() => setActiveTab("admin")}
           />
         </div>

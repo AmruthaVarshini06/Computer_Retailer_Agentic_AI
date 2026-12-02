@@ -33,8 +33,9 @@ function getStockTextColor(status: string): string {
 
 interface CustomerAdvisorTabProps {
   storeStatus: PublicStoreStatus;
-  onQuoteUpdated: () => Promise<void>;
+  onQuoteUpdated: (shouldApply?: () => boolean) => Promise<void>;
   onQuotePaid: (updated: QuotationDocumentData) => void;
+  onNewChat: () => void;
   onOpenAdmin: () => void;
 }
 
@@ -42,6 +43,7 @@ export function CustomerAdvisorTab({
   storeStatus,
   onQuoteUpdated,
   onQuotePaid,
+  onNewChat,
   onOpenAdmin,
 }: CustomerAdvisorTabProps) {
   const [messages, setMessages] = useState<ChatTurnMessage[]>([]);
@@ -56,6 +58,7 @@ export function CustomerAdvisorTab({
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const chatSessionIdRef = useRef(0);
 
   useEffect(() => {
     if (messages.length === 0 && !sending) return;
@@ -87,6 +90,7 @@ export function CustomerAdvisorTab({
   async function sendMessage(textToSend: string) {
     const trimmed = textToSend.trim();
     if (!trimmed || sending) return;
+    const requestSessionId = chatSessionIdRef.current;
 
     setErrorMsg(null);
     const historyForApi = messages.map((m) => ({
@@ -111,6 +115,7 @@ export function CustomerAdvisorTab({
         }),
       });
       const data = await res.json();
+      if (requestSessionId !== chatSessionIdRef.current) return;
       if (!res.ok) {
         throw new Error(data.error || "Unable to reach the AI Sales Advisor.");
       }
@@ -139,12 +144,18 @@ export function CustomerAdvisorTab({
         setActiveCategory("All");
         setCatalogFilter("");
       }
-      await onQuoteUpdated();
+      await onQuoteUpdated(
+        () => requestSessionId === chatSessionIdRef.current
+      );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Request failed.";
-      setErrorMsg(msg);
+      if (requestSessionId === chatSessionIdRef.current) {
+        const msg = err instanceof Error ? err.message : "Request failed.";
+        setErrorMsg(msg);
+      }
     } finally {
-      setSending(false);
+      if (requestSessionId === chatSessionIdRef.current) {
+        setSending(false);
+      }
     }
   }
 
@@ -247,11 +258,15 @@ export function CustomerAdvisorTab({
               <button
                 type="button"
                 onClick={() => {
+                  chatSessionIdRef.current += 1;
+                  setSending(false);
+                  setInput("");
                   setMessages([]);
                   setSelectedItemIds([]);
                   setActiveSpecMatches(null);
                   setLastSpecQuery(null);
                   setErrorMsg(null);
+                  onNewChat();
                 }}
                 className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >

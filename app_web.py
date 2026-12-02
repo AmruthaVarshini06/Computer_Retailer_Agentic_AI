@@ -19,6 +19,7 @@ import html
 import io
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -356,16 +357,125 @@ def _norm_specs(text: str) -> str:
 
 
 _SPEC_STOP_WORDS = {
-    "a", "an", "and", "any", "are", "available", "best", "build", "can", "catalog",
-    "compatible", "compare", "cost", "custom", "do", "find", "for", "from", "generate",
-    "get", "give", "have", "hello", "help", "hi", "how", "i", "in", "is", "it", "item",
-    "items", "list", "looking", "me", "model", "models", "much", "my", "name", "need",
-    "of", "official", "on", "option", "options", "or", "phone", "please", "price",
-    "prices", "product", "products", "quote", "quotation", "recommend", "same", "search",
-    "see", "select", "show", "spec", "specs", "specification", "specifications", "stock",
-    "store", "tell", "that", "the", "this", "to", "under", "upgrade", "upgrades", "want",
-    "what", "which", "with", "you", "your",
+    "a", "all", "an", "and", "any", "anything", "are", "at", "available", "affordable",
+    "best", "below", "budget", "build", "can", "catalog", "cheap", "compatible", "compare",
+    "computer", "computers", "cost", "could", "custom", "do", "everything", "find", "for",
+    "from", "generate", "get", "give", "good", "have", "hello", "help", "hi", "how", "i",
+    "in", "inr", "is", "it", "item", "items", "lakh", "lakhs", "less", "list", "looking",
+    "max", "maximum", "me", "model", "models", "most", "much", "my", "name", "need", "of",
+    "official", "on", "option", "options", "or", "particular", "phone", "please", "price",
+    "prices", "product", "products", "quote", "quotation", "recommend", "rs", "rupee",
+    "rupees", "same", "search", "see", "select", "show", "spec", "specs", "specification",
+    "specifications", "stock", "store", "suggest", "suitable", "tell", "than", "that", "the",
+    "this", "thousand", "to", "under", "up", "upgrade", "upgrades", "upto", "want", "what",
+    "which", "within", "with", "you", "your",
 }
+
+_BUDGET_QUERY_RE = re.compile(
+    r"\b(?:under|below|less\s+than|at\s+most|up\s+to|upto|within|max(?:imum)?|"
+    r"budget(?:\s+of|\s+is)?)\s*(?:₹|rs\.?|inr)?\s*"
+    r"(?P<amount>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>k|thousand|l|lakh|lakhs)?\b",
+    re.IGNORECASE,
+)
+
+_CATEGORY_SYNONYMS = {
+    "notebook": "laptop",
+    "notebooks": "laptop",
+    "pc": "desktop",
+    "pcs": "desktop",
+    "cpu": "processor",
+    "cpus": "processor",
+    "gpu": "graphics card",
+    "gpus": "graphics card",
+}
+
+
+def _singular_search_term(term: str) -> str:
+    if term == "accessories":
+        return "accessory"
+    if term in {"series", "species"}:
+        return term
+    if term.endswith("ies") and len(term) > 4:
+        return term[:-3] + "y"
+    if term.endswith("s") and not term.endswith(("ss", "ics")) and term != "graphics":
+        return term[:-1]
+    return term
+
+
+def _infer_search_constraints(
+    query_text: str, rows: list[dict[str, Any]]
+) -> tuple[Optional[str], Optional[str], Optional[float]]:
+    query_tokens = [
+        _singular_search_term(token)
+        for token in _norm_specs(query_text).split()
+    ]
+    query_token_set = set(query_tokens)
+
+    categories = {
+        str(row.get("category") or "").strip()
+        for row in rows
+        if str(row.get("category") or "").strip()
+    }
+    matched_categories: set[str] = set()
+    for category in categories:
+        category_tokens = [
+            _singular_search_term(token)
+            for token in _norm_specs(category).split()
+        ]
+        if category_tokens and all(token in query_token_set for token in category_tokens):
+            matched_categories.add(category)
+
+    category_names = {
+        " ".join(_singular_search_term(token) for token in _norm_specs(category).split()): category
+        for category in categories
+    }
+    for alias, target in _CATEGORY_SYNONYMS.items():
+        if alias in query_token_set:
+            target_key = " ".join(_singular_search_term(token) for token in _norm_specs(target).split())
+            if target_key in category_names:
+                matched_categories.add(category_names[target_key])
+    category = next(iter(matched_categories)) if len(matched_categories) == 1 else None
+    has_capacity_spec = any(
+        re.fullmatch(r"\d+(?:gb|tb|mhz|ghz)", token)
+        or token in {"ddr3", "ddr4", "ddr5"}
+        for token in query_tokens
+    )
+    if category and _norm_specs(category) in {"ram", "memory", "storage", "ssd", "hdd"} and has_capacity_spec:
+        category = None
+
+    item_text = " ".join(
+        f"{row.get('item_id', '')} {row.get('category', '')} "
+        f"{row.get('model_name', '')} {row.get('specs', '')}"
+        for row in rows
+    ).lower()
+    keyword_tokens: list[str] = []
+    for token in query_tokens:
+        if (
+            token in _SPEC_STOP_WORDS
+            or token.isdigit()
+            or re.fullmatch(r"\d+(?:k|thousand|l|lakh|lakhs)", token)
+        ):
+            continue
+        if token in _CATEGORY_SYNONYMS and token not in item_text:
+            continue
+        if token not in keyword_tokens:
+            keyword_tokens.append(token)
+    keyword = " ".join(keyword_tokens) or None
+
+    budget_match = _BUDGET_QUERY_RE.search(query_text or "")
+    budget: Optional[float] = None
+    if budget_match:
+        try:
+            budget = float(budget_match.group("amount").replace(",", ""))
+            unit = (budget_match.group("unit") or "").lower()
+            if unit in {"k", "thousand"}:
+                budget *= 1_000
+            elif unit in {"l", "lakh", "lakhs"}:
+                budget *= 100_000
+        except ValueError:
+            budget = None
+
+    return category, keyword, budget
 
 
 def find_same_spec_matches(
@@ -428,7 +538,20 @@ def find_same_spec_matches(
                 if _norm_specs(it["specs"]) in matched_specs:
                     by_id[it["item_id"]] = it
 
-    return list(by_id.values())
+    category, keyword, budget = _infer_search_constraints(query_text, rows)
+    filtered = []
+    for item in by_id.values():
+        if category and _norm_specs(item["category"]) != _norm_specs(category):
+            continue
+        item_text = _norm_specs(
+            f"{item['item_id']} {item['category']} {item['model_name']} {item['specs']}"
+        )
+        if keyword and any(token not in item_text for token in keyword.split()):
+            continue
+        if budget is not None and item["selling_price"] > budget:
+            continue
+        filtered.append(item)
+    return sorted(filtered, key=lambda item: (item["selling_price"], item["model_name"]))
 
 
 def calculate_price_with_tax(
@@ -752,7 +875,9 @@ def build_system_instruction() -> str:
         "3. PRIVACY PROTECTION: Never reveal wholesale buy prices, purchase costs, or profit margins.\n"
         f"4. Always clarify whether prices are BEFORE GST or AFTER {cfg['gst_rate_percent']:.1f}% GST.\n"
         "5. Ask for the customer's name and phone number before calling `generate_quotation`.\n"
-        "6. After calling `generate_quotation`, let the customer know their formatted Quotation Document is displayed on screen and awaits Store Owner approval before payment unlocks."
+        "6. Preserve any category, product, model, and specification the customer requests as strict search filters. Never return unrelated categories or broaden a filter to fill results. Return all products that match the requested filters and budget.\n"
+        "7. If the customer gives only a budget without a category, product, or spec, search all categories.\n"
+        "8. After calling `generate_quotation`, let the customer know their formatted Quotation Document is displayed on screen and awaits Store Owner approval before payment unlocks."
     )
 
 
@@ -778,6 +903,17 @@ def run_chat_turn(message: str, history: list[dict[str, str]]) -> dict[str, Any]
         keyword: Optional[str] = None,
     ) -> dict[str, Any]:
         """Search the uploaded store inventory and return matching products with public pre-GST prices."""
+        requested_category, requested_keyword, requested_budget = _infer_search_constraints(
+            message, STORE.get_inventory()
+        )
+        if requested_category is not None or requested_keyword is not None:
+            category = requested_category
+            keyword = requested_keyword
+        elif requested_budget is not None:
+            category = None
+            keyword = None
+        if requested_budget is not None:
+            max_budget = requested_budget
         res = search_dataset(category=category, max_budget=max_budget, keyword=keyword)
         for item in res.get("items", []):
             if item["item_id"] not in matched_items:
@@ -857,149 +993,715 @@ HTML_PAGE = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Computer Retail AI Sales & Quotation Assistant</title>
+<title>Retail Quote AI — Computer Sales & GST Quotation Assistant</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
 <style>
-  body { font-family: system-ui, -apple-system, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; }
-  header { background: #fff; border-bottom: 1px solid #e2e8f0; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
-  .tabs { display: flex; gap: 8px; }
-  button { cursor: pointer; border: 1px solid #cbd5e1; background: #fff; padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 600; }
-  button.primary { background: #1d4ed8; color: #fff; border-color: #1d4ed8; }
-  button.active { background: #0f172a; color: #fff; border-color: #0f172a; }
-  main { max-width: 1120px; margin: 24px auto; padding: 0 16px; }
-  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px; margin-bottom: 20px; }
-  .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 20px; }
-  @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
-  .chat-log { height: 380px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px; background: #f8fafc; margin-bottom: 12px; }
-  .msg { padding: 10px 12px; border-radius: 8px; margin-bottom: 10px; white-space: pre-wrap; font-size: 14px; line-height: 1.5; }
-  .msg.user { background: #0f172a; color: #fff; margin-left: 15%; }
-  .msg.assistant { background: #fff; border: 1px solid #e2e8f0; margin-right: 10%; }
-  input, select { width: 100%; box-sizing: border-box; padding: 9px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; }
-  label { display: block; font-size: 12px; font-weight: 600; color: #475569; margin-bottom: 4px; }
-  .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 12px; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th, td { border-bottom: 1px solid #e2e8f0; padding: 8px; text-align: left; }
-  th { background: #f8fafc; color: #475569; }
-  .hidden { display: none; }
+  :root {
+    --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+    --font-sans: "DM Sans", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, monospace;
+    --bg-canvas: #f4f6f9;
+    --bg-surface: #ffffff;
+    --ink: #0f172a;
+    --ink-muted: #475569;
+    --ink-subtle: #64748b;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --accent: #1d4ed8;
+    --accent-hover: #1e40af;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: var(--font-sans);
+    background: var(--bg-canvas);
+    color: var(--ink);
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    -webkit-font-smoothing: antialiased;
+  }
+  h1, h2, h3, h4, .font-display { font-family: var(--font-display); }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .tabular { font-variant-numeric: tabular-nums; }
+  .hidden { display: none !important; }
+  button, input, select { font-family: inherit; }
+  button {
+    cursor: pointer;
+    border: 1px solid var(--border-strong);
+    background: #fff;
+    color: var(--ink);
+    padding: 8px 14px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    transition: background-color 0.15s, border-color 0.15s, transform 0.15s, box-shadow 0.15s;
+  }
+  button:hover:not(:disabled) { background: #f8fafc; }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.dark { background: var(--ink); color: #fff; border-color: var(--ink); }
+  button.dark:hover:not(:disabled) { background: #1e293b; }
+  button.ghost { border-color: transparent; background: transparent; color: var(--ink-muted); }
+  button.ghost:hover:not(:disabled) { background: #f1f5f9; color: var(--ink); }
+  input, select {
+    width: 100%;
+    padding: 9px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    font-size: 13.5px;
+    color: var(--ink);
+    background: #fff;
+  }
+  input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
+  label { display: block; font-size: 12px; font-weight: 600; color: #334155; margin-bottom: 6px; }
+
+  /* 3-Zone Top Bar */
+  .topbar {
+    background: #fff;
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 0 24px;
+    height: 56px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+  }
+  .brand-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    font-family: var(--font-display);
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 260px;
+  }
+  .brand-btn:hover { background: transparent; }
+  .nav-links { display: flex; align-items: center; gap: 24px; }
+  .nav-link {
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    background: transparent;
+    padding: 6px 0;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--ink-muted);
+    white-space: nowrap;
+  }
+  .nav-link:hover { background: transparent; color: var(--ink); }
+  .nav-link.active { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+  @media (max-width: 780px) { .nav-links { display: none; } .topbar-inner { padding: 0 16px; } }
+
+  /* Main Container */
+  main {
+    flex: 1;
+    max-width: 1280px;
+    width: 100%;
+    margin: 0 auto;
+    padding: 24px;
+  }
+  @media (max-width: 640px) { main { padding: 16px; } }
+
+  /* Storefront Banner */
+  .hero-banner {
+    background: #0f172a;
+    color: #fff;
+    border-radius: 16px;
+    padding: 22px 26px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    flex-wrap: wrap;
+    margin-bottom: 26px;
+    box-shadow: 0 1px 2px rgba(15,23,42,0.06);
+  }
+  .hero-eyebrow { font-size: 12px; font-weight: 500; color: #cbd5e1; margin-bottom: 4px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .hero-dot { color: #60a5fa; font-weight: 700; }
+  .hero-title { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; color: #fff; }
+  .hero-loc { margin-top: 5px; font-size: 13px; color: #cbd5e1; }
+  .hero-metrics { display: flex; align-items: center; flex-wrap: wrap; gap: 0; }
+  .hero-metric { padding: 0 18px; border-left: 1px solid rgba(148,163,184,0.28); }
+  .hero-metric:first-child { padding-left: 0; border-left: none; }
+  .hero-metric-lbl { font-size: 11px; color: #94a3b8; }
+  .hero-metric-val { font-size: 14px; font-weight: 600; color: #fff; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  @media (max-width: 640px) {
+    .hero-metric { padding: 6px 14px 6px 0; border-left: none; }
+  }
+
+  /* Workspace Grid */
+  .workspace-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 8fr) minmax(0, 4fr);
+    gap: 22px;
+    align-items: stretch;
+    margin-bottom: 30px;
+  }
+  @media (max-width: 980px) { .workspace-grid { grid-template-columns: 1fr; } }
+
+  .panel {
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    box-shadow: 0 1px 2px rgba(15,23,42,0.04);
+    overflow: hidden;
+  }
+  .panel-header {
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: #fff;
+  }
+  .panel-title { margin: 0; font-size: 15.5px; font-weight: 700; color: var(--ink); }
+  .panel-sub { font-size: 12px; color: var(--ink-subtle); margin-top: 2px; }
+
+  /* Chat Column */
+  .chat-panel { display: flex; flex-direction: column; min-height: 540px; }
+  .chat-viewport {
+    flex: 1;
+    max-height: 520px;
+    overflow-y: auto;
+    padding: 20px;
+    background: #fafbfc;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .empty-advisor {
+    margin: auto;
+    max-width: 560px;
+    text-align: center;
+    padding: 24px 8px;
+  }
+  .empty-icon {
+    width: 42px; height: 42px;
+    border-radius: 12px;
+    background: #f1f5f9;
+    border: 1px solid var(--border);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-family: var(--font-mono); font-size: 13px; font-weight: 700; color: #334155;
+    margin-bottom: 12px;
+  }
+  .empty-title { margin: 0 0 6px 0; font-size: 17px; font-weight: 700; color: var(--ink); }
+  .empty-desc { margin: 0; font-size: 13px; color: var(--ink-muted); line-height: 1.55; }
+  .steps-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 16px;
+    margin-top: 20px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    text-align: left;
+  }
+  @media (max-width: 600px) { .steps-grid { grid-template-columns: 1fr; } }
+  .step-tag { font-family: var(--font-mono); font-size: 11px; font-weight: 600; color: var(--accent); margin-bottom: 4px; }
+  .step-text { font-size: 12px; color: var(--ink-muted); line-height: 1.45; margin: 0; }
+
+  .msg-row-user { display: flex; justify-content: flex-end; }
+  .msg-user {
+    max-width: 85%;
+    background: #0f172a;
+    color: #fff;
+    padding: 11px 16px;
+    border-radius: 16px 16px 4px 16px;
+    font-size: 13.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+  }
+  .msg-assistant {
+    width: 100%;
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: #1e293b;
+  }
+  .msg-assistant p { margin: 6px 0; }
+  .msg-assistant ul, .msg-assistant ol { margin: 6px 0; padding-left: 20px; }
+  .msg-assistant code { font-family: var(--font-mono); font-size: 12px; background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }
+  .msg-assistant table { width: 100%; border-collapse: collapse; font-size: 12px; margin: 8px 0; border: 1px solid var(--border); }
+  .msg-assistant th, .msg-assistant td { border-bottom: 1px solid var(--border); padding: 7px 10px; text-align: left; }
+  .msg-assistant th { background: #f8fafc; font-weight: 600; }
+
+  .selection-bar {
+    padding: 10px 20px;
+    background: #eff6ff;
+    border-top: 1px solid #bfdbfe;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .composer-box { padding: 14px 20px; border-top: 1px solid var(--border); background: #fff; }
+  .quick-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .quick-chip {
+    background: #f8fafc;
+    border: 1px solid var(--border);
+    color: #334155;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 6px 11px;
+    border-radius: 8px;
+  }
+  .quick-chip:hover:not(:disabled) { background: #f1f5f9; border-color: var(--border-strong); }
+
+  /* Quotation Panel */
+  .quote-panel { padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+  .quote-sheet { border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: #fff; font-size: 12px; }
+  .quote-sheet-hdr { background: #0f172a; color: #fff; padding: 14px 16px; }
+  .quote-sheet-id { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: #93c5fd; margin-top: 3px; word-break: break-all; }
+  .quote-sheet-body { padding: 14px 16px; }
+
+  /* Catalog Toolbar & Grid */
+  .catalog-toolbar {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 16px;
+  }
+  .cat-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    background: #e2e8f0;
+    padding: 4px;
+    border-radius: 8px;
+  }
+  .cat-tab {
+    border: none;
+    background: transparent;
+    color: #475569;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 6px;
+  }
+  .cat-tab.active { background: #fff; color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px rgba(15,23,42,0.06); }
+  .catalog-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+  }
+  @media (max-width: 980px) { .catalog-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 640px) { .catalog-grid { grid-template-columns: 1fr; } }
+  .sku-card {
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 14px;
+    transition: transform 0.15s, box-shadow 0.15s, border-color 0.15s;
+  }
+  .sku-card:hover { transform: translateY(-2px); box-shadow: 0 4px 12px rgba(15,23,42,0.06); }
+  .sku-card.selected { border-color: #2563eb; box-shadow: 0 0 0 1px rgba(37,99,235,0.2); }
+
+  /* Admin Layout */
+  .admin-kpis {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    background: #f8fafc;
+    border-top: 1px solid var(--border);
+  }
+  @media (max-width: 780px) { .admin-kpis { grid-template-columns: repeat(2, 1fr); } }
+  .admin-kpi { padding: 14px 20px; border-right: 1px solid var(--border); }
+  .admin-kpi:last-child { border-right: none; }
+  .admin-kpi-lbl { font-size: 11.5px; color: var(--ink-subtle); }
+  .admin-kpi-val { font-family: var(--font-mono); font-size: 18px; font-weight: 700; color: var(--ink); margin-top: 3px; }
+  .form-grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; margin-bottom: 14px; }
+  .form-grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 16px; }
+  @media (max-width: 780px) { .form-grid-2, .form-grid-4 { grid-template-columns: 1fr; } }
+  .data-table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; }
+  table.data-table { width: 100%; border-collapse: collapse; font-size: 12px; text-align: left; }
+  table.data-table th, table.data-table td { border-bottom: 1px solid #f1f5f9; padding: 10px 12px; vertical-align: middle; }
+  table.data-table th { background: #f8fafc; color: #475569; font-weight: 600; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  table.data-table th.priv, table.data-table td.priv { background: rgba(254,243,199,0.5); color: #78350f; }
+
+  footer {
+    border-top: 1px solid var(--border);
+    background: #fff;
+    padding: 14px 24px;
+    font-size: 12px;
+    color: var(--ink-subtle);
+  }
+  .footer-inner { max-width: 1280px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+
+  @media print {
+    .no-print { display: none !important; }
+    body { background: #fff; }
+    .panel { border: none; box-shadow: none; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <strong id="brandTitle">Computer Retail AI Advisor</strong>
-  <div class="tabs">
-    <button id="tabBtnCust" class="active" onclick="showTab('customer')">Customer AI Advisor</button>
-    <button id="tabBtnAdmin" onclick="showTab('admin')">Store Owner Setup (Admin)</button>
+<header class="topbar no-print">
+  <div class="topbar-inner">
+    <button type="button" class="brand-btn" id="brandTitle" onclick="jumpTo('top')">Retail Quote AI</button>
+    <nav class="nav-links" aria-label="Primary Navigation">
+      <button type="button" id="navAdvisor" class="nav-link active" onclick="jumpTo('advisor-workspace')">AI Advisor</button>
+      <button type="button" class="nav-link" onclick="jumpTo('store-catalog')">Product Catalog</button>
+      <button type="button" class="nav-link" onclick="jumpTo('quotation-panel')">Quotation</button>
+      <button type="button" id="navAdmin" class="nav-link" onclick="showTab('admin')">Admin Setup</button>
+    </nav>
+    <button type="button" id="workspaceSwitchBtn" class="dark" onclick="toggleWorkspace()">Store Owner Setup (Admin)</button>
   </div>
 </header>
+
 <main>
+  <!-- TAB 1: CUSTOMER AI ADVISOR -->
   <section id="tabCustomer">
-    <div class="card">
-      <h2 id="storeBanner" style="margin:0 0 6px 0;">Computer Retail Storefront</h2>
-      <div id="storeLoc" style="color:#475569;font-size:14px;">Location / GSTIN pending setup</div>
-    </div>
-    <div class="grid">
-      <div class="card">
-        <div class="chat-log" id="chatLog"></div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-          <button onclick="sendQuick('Best coding laptop under ₹50,000')">Best coding laptop under ₹50,000</button>
-          <button onclick="sendQuick('Custom office PC quote')">Custom office PC quote</button>
-          <button onclick="sendQuick('SSD & RAM upgrade options')">SSD & RAM upgrade options</button>
+    <div class="hero-banner no-print">
+      <div style="min-width:0;">
+        <div class="hero-eyebrow">
+          <span>Authorized Hardware Showroom</span>
+          <span class="hero-dot">·</span>
+          <span>Live Dataset Pricing</span>
         </div>
-        <form onsubmit="event.preventDefault(); sendChat();" style="display:flex;gap:8px;">
-          <input id="chatInput" placeholder="Ask about laptops, custom PCs, upgrades, or share name & phone for a quote..." />
-          <button type="submit" class="primary">Send</button>
-        </form>
+        <h1 class="hero-title" id="storeBanner">Computer Retail Storefront</h1>
+        <div class="hero-loc" id="storeLoc">Store location & GSTIN awaiting owner configuration</div>
       </div>
-      <div class="card">
-        <h3 style="margin-top:0;">Official Quotation Document</h3>
-        <div id="quoteBox" style="font-size:13px;color:#475569;">No quotation generated yet. Share your requirements along with your name and phone number to view your formatted quotation document here.</div>
+      <div class="hero-metrics">
+        <div class="hero-metric">
+          <div class="hero-metric-lbl">Active Catalog</div>
+          <div class="hero-metric-val" id="heroCatalogCount">Awaiting upload</div>
+        </div>
+        <div class="hero-metric">
+          <div class="hero-metric-lbl">GST Rate</div>
+          <div class="hero-metric-val" id="heroGst">18%</div>
+        </div>
+        <div class="hero-metric">
+          <div class="hero-metric-lbl">Quote Validity</div>
+          <div class="hero-metric-val" id="heroValidity">3 Days</div>
+        </div>
+        <div id="heroUploadWrap" style="margin-left:16px;">
+          <button type="button" style="background:#fff;color:#0f172a;border-color:#fff;font-size:12px;" onclick="showTab('admin')">Upload in Admin</button>
+        </div>
       </div>
     </div>
-    <div class="card" id="catalogCard">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+
+    <div id="advisor-workspace" class="workspace-grid">
+      <!-- Chat Column -->
+      <section class="panel chat-panel no-print">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">Customer AI Advisor</h2>
+            <div class="panel-sub">Compare store hardware by workload, specs, or budget and generate official GST quotes.</div>
+          </div>
+          <button type="button" id="newChatBtn" class="ghost hidden" style="font-size:12px;padding:6px 10px;" onclick="resetChat()">New Chat</button>
+        </div>
+
+        <div class="chat-viewport" id="chatLog"></div>
+
+        <div id="selectionBar" class="selection-bar hidden">
+          <div>
+            Selected (<span id="selCount">0</span>): <span id="selIds" class="mono" style="font-weight:600;"></span>
+            <button type="button" class="ghost" style="padding:2px 6px;font-size:11px;margin-left:4px;" onclick="clearSelected()">Clear</button>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" style="font-size:12px;padding:6px 10px;" onclick="sendSelectedGst()">Calculate GST Total</button>
+            <button type="button" class="primary" style="font-size:12px;padding:6px 10px;" onclick="sendSelectedQuote()">Quote Selected</button>
+          </div>
+        </div>
+
+        <div class="composer-box">
+          <div class="quick-row">
+            <button type="button" class="quick-chip" onclick="sendQuick('Best coding laptop under ₹50,000')">Best coding laptop under ₹50,000</button>
+            <button type="button" class="quick-chip" onclick="sendQuick('Custom office PC quote')">Custom office PC quote</button>
+            <button type="button" class="quick-chip" onclick="sendQuick('SSD & RAM upgrade options')">SSD & RAM upgrade options</button>
+          </div>
+          <form onsubmit="event.preventDefault(); sendChat();" style="display:flex;gap:10px;">
+            <input id="chatInput" placeholder="Ask for laptops, custom PCs, specs, or share name & phone for a quote..." />
+            <button type="submit" id="sendBtn" class="primary" style="white-space:nowrap;padding:9px 18px;">Send</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Official Quotation Document Panel -->
+      <aside id="quotation-panel" class="panel quote-panel">
+        <div class="no-print">
+          <h2 class="panel-title">Quotation Document</h2>
+          <div class="panel-sub">Official GST document & vendor-approved checkout</div>
+        </div>
+        <div id="quoteBox" style="flex:1;display:flex;flex-direction:column;"></div>
+      </aside>
+    </div>
+
+    <!-- Product Catalog & Specification Matches -->
+    <section id="store-catalog" class="no-print" style="padding-top:6px;">
+      <div class="catalog-toolbar">
         <div>
-          <h3 id="catalogTitle" style="margin:0;">All Store Products (0)</h3>
-          <div id="catalogSub" style="font-size:12px;color:#64748b;margin-top:2px;">Live catalog from the store dataset · All prices before GST</div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <h2 id="catalogTitle" style="margin:0;font-size:19px;font-weight:700;">All Store Products (0)</h2>
+            <button type="button" id="showAllBtn" class="hidden" style="font-size:12px;padding:4px 10px;color:#1d4ed8;background:#eff6ff;border-color:#bfdbfe;" onclick="clearSpecFilter()">Show All Products</button>
+          </div>
+          <div id="catalogSub" style="font-size:13px;color:#64748b;margin-top:3px;">Live store inventory · Every SKU displayed below before GST</div>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <button id="showAllBtn" class="hidden" onclick="clearSpecFilter()">Show All Products</button>
-          <input id="catalogFilter" oninput="renderCatalog()" placeholder="Filter by spec, model, category..." style="width:240px;" />
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div id="catTabsWrap" class="cat-tabs hidden"></div>
+          <input id="catalogFilter" oninput="renderCatalog()" placeholder="Filter by spec, model, SKU..." style="width:230px;" />
         </div>
       </div>
-      <div id="catalogGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px;"></div>
-    </div>
+      <div id="catalogGrid" class="catalog-grid"></div>
+    </section>
   </section>
 
+  <!-- TAB 2: STORE OWNER SETUP (ADMIN) -->
   <section id="tabAdmin" class="hidden">
-    <div id="pinGate" class="card" style="max-width:420px;margin:30px auto;">
-      <h3 style="margin-top:0;">Admin PIN Unlock (Default: 1234)</h3>
-      <form onsubmit="event.preventDefault(); unlockAdmin();" style="display:flex;flex-direction:column;gap:10px;">
-        <input id="pinInput" type="password" placeholder="Enter PIN" />
-        <button type="submit" class="primary">Unlock Admin</button>
-        <div id="pinMsg" style="font-size:13px;color:#dc2626;"></div>
-      </form>
+    <div id="pinGate" class="panel" style="max-width:440px;margin:40px auto;">
+      <div style="background:#0f172a;color:#fff;padding:20px 24px;">
+        <div style="font-size:11.5px;color:#cbd5e1;margin-bottom:4px;">PIN-Protected Owner Console</div>
+        <h1 style="margin:0;font-size:20px;font-weight:700;">Store Owner Setup (Admin)</h1>
+      </div>
+      <div style="padding:24px;">
+        <p style="margin:0 0 16px 0;font-size:13.5px;color:#475569;line-height:1.55;">
+          Enter your store owner PIN (default: <span class="mono" style="font-weight:600;color:#0f172a;">1234</span>) to configure margins, upload your product dataset, and approve customer orders.
+        </p>
+        <form onsubmit="event.preventDefault(); unlockAdmin();" style="display:flex;flex-direction:column;gap:12px;">
+          <div>
+            <label for="pinInput">Admin PIN</label>
+            <input id="pinInput" type="password" placeholder="Enter PIN" autocomplete="off" />
+          </div>
+          <div id="pinMsg" style="font-size:12.5px;color:#dc2626;font-weight:500;"></div>
+          <button type="submit" class="dark" style="width:100%;padding:10px 16px;">Unlock Admin Panel</button>
+        </form>
+      </div>
     </div>
 
-    <div id="adminPanel" class="hidden">
-      <div class="card">
-        <h3 style="margin-top:0;">Store Configuration</h3>
-        <div class="row">
-          <div><label>Store Name</label><input id="cfgName" /></div>
-          <div><label>Store Location / GSTIN</label><input id="cfgLoc" /></div>
+    <div id="adminPanel" class="hidden" style="display:flex;flex-direction:column;gap:22px;">
+      <!-- Admin Metrics Strip -->
+      <section class="panel">
+        <div class="panel-header">
+          <div>
+            <h1 class="panel-title" style="font-size:18px;">Store Owner Setup & Inventory Console</h1>
+            <div class="panel-sub">Changes saved here update the Customer AI Advisor immediately. Buy prices and margins stay strictly private.</div>
+          </div>
+          <button type="button" style="background:#f1f5f9;font-size:12px;" onclick="lockAdmin()">Lock Admin Panel</button>
         </div>
-        <div class="row">
-          <div><label>Default Margin %</label><input id="cfgMargin" type="number" step="0.1" value="10" /></div>
-          <div><label>GST Rate %</label><input id="cfgGst" type="number" step="0.1" value="18" /></div>
-          <div><label>Quote Validity Days</label><input id="cfgDays" type="number" value="3" /></div>
-          <div><label>On-Demand Advance %</label><input id="cfgAdv" type="number" step="0.5" value="20" /></div>
+        <div class="admin-kpis">
+          <div class="admin-kpi">
+            <div class="admin-kpi-lbl">Uploaded SKUs</div>
+            <div class="admin-kpi-val" id="kpiSkus">0</div>
+          </div>
+          <div class="admin-kpi">
+            <div class="admin-kpi-lbl">Default Margin</div>
+            <div class="admin-kpi-val" id="kpiMargin">10%</div>
+          </div>
+          <div class="admin-kpi">
+            <div class="admin-kpi-lbl">GST Billing Rate</div>
+            <div class="admin-kpi-val" id="kpiGst">18%</div>
+          </div>
+          <div class="admin-kpi">
+            <div class="admin-kpi-lbl">Pending / Total Quotes</div>
+            <div class="admin-kpi-val" id="kpiQuotes">0 / 0</div>
+          </div>
         </div>
-        <button class="primary" onclick="saveConfig()">Save Store Settings</button>
-        <span id="cfgMsg" style="margin-left:12px;font-size:13px;color:#15803d;"></span>
-      </div>
+      </section>
 
-      <div class="card">
-        <h3 style="margin-top:0;">Upload Inventory (.csv or .xlsx)</h3>
-        <input type="file" id="fileInput" accept=".csv,.xlsx,.xls" onchange="uploadDataset()" />
-        <div id="uploadMsg" style="margin:10px 0;font-size:13px;"></div>
-        <div style="overflow-x:auto;"><table id="invTable"></table></div>
-      </div>
-
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <h3 style="margin:0;">Quotes & Order Approvals (quotes_log.csv)</h3>
-          <button onclick="refreshQuotes()">Refresh</button>
+      <!-- Store Config -->
+      <section class="panel" style="padding:22px;">
+        <h2 class="panel-title" style="margin-bottom:4px;">Store Identity & Tax Configuration</h2>
+        <div class="panel-sub" style="margin-bottom:16px;">Live parameters used for customer banner display, margin fallback, GST computation, and quotation terms.</div>
+        <div class="form-grid-2">
+          <div><label for="cfgName">Store Name</label><input id="cfgName" placeholder="e.g., Sri Sai Computer World" /></div>
+          <div><label for="cfgLoc">Store Location / GSTIN</label><input id="cfgLoc" placeholder="e.g., SP Road, Bengaluru · GSTIN 29ABCDE1234F1Z5" /></div>
         </div>
-        <div style="overflow-x:auto;margin-top:12px;"><table id="quotesTable"></table></div>
-      </div>
+        <div class="form-grid-4">
+          <div><label for="cfgMargin">Default Profit Margin %</label><input id="cfgMargin" type="number" step="0.1" value="10" /></div>
+          <div><label for="cfgGst">GST Rate %</label><input id="cfgGst" type="number" step="0.1" value="18" /></div>
+          <div><label for="cfgDays">Quote Validity Days</label><input id="cfgDays" type="number" value="3" /></div>
+          <div><label for="cfgAdv">On-Demand Advance %</label><input id="cfgAdv" type="number" step="0.5" value="20" /></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+          <button type="button" class="primary" onclick="saveConfig()">Save Store Settings</button>
+          <span id="cfgMsg" style="font-size:12.5px;font-weight:500;"></span>
+        </div>
+      </section>
+
+      <!-- Dataset Upload & Preview -->
+      <section class="panel" style="padding:22px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;">
+          <div>
+            <h2 class="panel-title">Inventory Dataset Upload (.csv or .xlsx)</h2>
+            <div class="panel-sub">Required columns: <span class="mono">item_id, category, model_name, specs, buy_price, margin_percent</span> (optional: stock_status)</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <input id="invSearch" oninput="renderInvTable(adminInventoryCache)" placeholder="Search SKU or model..." style="width:200px;" />
+            <a href="/api/admin/template" download="inventory_template.csv" style="text-decoration:none;">
+              <button type="button" style="background:#f1f5f9;font-size:12px;">CSV Header Template</button>
+            </a>
+            <label style="margin:0;cursor:pointer;">
+              <span style="display:inline-block;background:#0f172a;color:#fff;padding:8px 14px;border-radius:8px;font-size:12px;font-weight:600;">Upload Dataset</span>
+              <input type="file" id="fileInput" accept=".csv,.xlsx,.xls" onchange="uploadDataset()" style="display:none;" />
+            </label>
+          </div>
+        </div>
+        <div id="uploadMsg" style="margin-bottom:12px;font-size:12.5px;font-weight:500;"></div>
+        <div class="data-table-wrap"><table id="invTable" class="data-table"></table></div>
+      </section>
+
+      <!-- Quotes & Order Approvals -->
+      <section class="panel" style="padding:22px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;">
+          <div>
+            <h2 class="panel-title">Quotes & Order Approvals (quotes_log.csv)</h2>
+            <div class="panel-sub">Approve customer quotations before payment is unlocked</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div id="quoteFilterTabs" class="cat-tabs"></div>
+            <button type="button" style="background:#f1f5f9;font-size:12px;" onclick="refreshQuotes()">Refresh</button>
+          </div>
+        </div>
+        <div class="data-table-wrap"><table id="quotesTable" class="data-table"></table></div>
+      </section>
     </div>
   </section>
 </main>
+
+<footer class="no-print">
+  <div class="footer-inner">
+    <span id="footerBrand">Retail Quote AI · Live GST Quotation & Hardware Advisory</span>
+    <div style="display:flex;gap:12px;align-items:center;">
+      <button type="button" class="ghost" style="padding:0;font-size:12px;" onclick="showTab('customer')">Customer AI Advisor</button>
+      <span>·</span>
+      <button type="button" class="ghost" style="padding:0;font-size:12px;" onclick="showTab('admin')">Store Owner Setup (Admin)</button>
+    </div>
+  </div>
+</footer>
+
 <script>
 let history = [];
 let adminToken = "";
 let currentQuote = null;
+let dismissedQuoteId = null;
 let quotePollTimer = null;
+let isSending = false;
+let hasDatasetGlobal = false;
+let catalogItems = [];
+let activeSpecMatches = null;
+let lastSpecQuery = "";
+let activeCategory = "All";
+let selectedItemIds = [];
+let adminInventoryCache = [];
+let adminQuotesCache = [];
+let activeQuoteFilter = "All";
+
+function el(tag, css, text) {
+  const node = document.createElement(tag);
+  if (css) node.style.cssText = css;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function fmtInr(v) {
+  return "₹" + Number(v || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
 
 function showTab(t) {
   document.getElementById("tabCustomer").classList.toggle("hidden", t !== "customer");
   document.getElementById("tabAdmin").classList.toggle("hidden", t !== "admin");
-  document.getElementById("tabBtnCust").classList.toggle("active", t === "customer");
-  document.getElementById("tabBtnAdmin").classList.toggle("active", t === "admin");
+  const navAdv = document.getElementById("navAdvisor");
+  const navAdm = document.getElementById("navAdmin");
+  const sw = document.getElementById("workspaceSwitchBtn");
+  if (navAdv) navAdv.classList.toggle("active", t === "customer");
+  if (navAdm) navAdm.classList.toggle("active", t === "admin");
+  if (sw) {
+    sw.textContent = t === "customer" ? "Store Owner Setup (Admin)" : "Customer AI Advisor";
+    sw.className = t === "customer" ? "dark" : "primary";
+  }
   if (t === "customer") loadPublic();
 }
 
-let catalogItems = [];
-let activeSpecMatches = null;
-let lastSpecQuery = "";
+function toggleWorkspace() {
+  const isCustVisible = !document.getElementById("tabCustomer").classList.contains("hidden");
+  showTab(isCustVisible ? "admin" : "customer");
+}
+
+function jumpTo(id) {
+  showTab("customer");
+  if (id === "top") { window.scrollTo({ top: 0, behavior: "smooth" }); return; }
+  const target = document.getElementById(id);
+  if (target) target.scrollIntoView({ behavior: "smooth" });
+}
 
 async function loadPublic() {
   const res = await fetch("/api/public");
   const d = await res.json();
-  document.getElementById("brandTitle").textContent = d.store_name || "Computer Retail AI Advisor";
+  const brand = d.store_name || "Retail Quote AI";
+  document.getElementById("brandTitle").textContent = brand;
+  document.getElementById("footerBrand").textContent = brand + " · Live GST Quotation & Hardware Advisory";
   document.getElementById("storeBanner").textContent = d.store_name || "Computer Retail Storefront";
-  document.getElementById("storeLoc").textContent = (d.store_location_gstin || "Location / GSTIN pending setup") + " · GST " + d.gst_rate_percent + "% · " + d.item_count + " SKU(s)";
+  document.getElementById("storeLoc").textContent = d.store_location_gstin || "Store location & GSTIN awaiting owner configuration";
+  hasDatasetGlobal = d.item_count > 0;
+  document.getElementById("heroCatalogCount").textContent = hasDatasetGlobal ? (d.item_count + " SKU" + (d.item_count === 1 ? "" : "s")) : "Awaiting upload";
+  document.getElementById("heroGst").textContent = d.gst_rate_percent + "%";
+  const vDays = d.quote_validity_days || 3;
+  document.getElementById("heroValidity").textContent = vDays + " Day" + (vDays === 1 ? "" : "s");
+  document.getElementById("heroUploadWrap").classList.toggle("hidden", hasDatasetGlobal);
   catalogItems = Array.isArray(d.catalog_items) ? d.catalog_items : [];
   renderCatalog();
-  renderQuote(d.latest_quote);
+  renderCurrentChatQuote(d.latest_quote);
+  if (!history.length) renderChat();
+}
+
+function toggleSelect(itemId) {
+  if (selectedItemIds.includes(itemId)) {
+    selectedItemIds = selectedItemIds.filter(x => x !== itemId);
+  } else {
+    selectedItemIds = [...selectedItemIds, itemId];
+  }
+  updateSelectionBar();
+  renderChat();
+  renderCatalog();
+}
+
+function clearSelected() {
+  selectedItemIds = [];
+  updateSelectionBar();
+  renderChat();
+  renderCatalog();
+}
+
+function updateSelectionBar() {
+  const bar = document.getElementById("selectionBar");
+  bar.classList.toggle("hidden", selectedItemIds.length === 0);
+  document.getElementById("selCount").textContent = String(selectedItemIds.length);
+  document.getElementById("selIds").textContent = selectedItemIds.join(", ");
+}
+
+function sendSelectedGst() {
+  if (!selectedItemIds.length) return;
+  sendQuick("Calculate the GST-inclusive total for item IDs: " + selectedItemIds.join(", "));
+}
+
+function sendSelectedQuote() {
+  if (!selectedItemIds.length) return;
+  sendQuick("I want to generate an official quotation for item IDs: " + selectedItemIds.join(", ") + ". Please ask me for any details you need.");
 }
 
 function clearSpecFilter() {
@@ -1013,67 +1715,101 @@ function renderCatalog() {
   const titleEl = document.getElementById("catalogTitle");
   const subEl = document.getElementById("catalogSub");
   const showAllBtn = document.getElementById("showAllBtn");
+  const tabsWrap = document.getElementById("catTabsWrap");
   const filterVal = (document.getElementById("catalogFilter").value || "").trim().toLowerCase();
   const isSpecFiltered = Array.isArray(activeSpecMatches) && activeSpecMatches.length > 0;
   const base = isSpecFiltered ? activeSpecMatches : catalogItems;
-  const tokens = filterVal ? filterVal.split(/\s+/).filter(Boolean) : [];
+
+  const uniqueCats = Array.from(new Set(base.map(it => String(it.category || "").trim()).filter(Boolean)));
+  const categories = ["All", ...uniqueCats];
+  if (!categories.includes(activeCategory)) activeCategory = "All";
+
+  tabsWrap.innerHTML = "";
+  if (hasDatasetGlobal && categories.length > 2) {
+    tabsWrap.classList.remove("hidden");
+    categories.forEach(cat => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cat-tab" + (activeCategory === cat ? " active" : "");
+      btn.textContent = cat;
+      btn.onclick = () => { activeCategory = cat; renderCatalog(); };
+      tabsWrap.appendChild(btn);
+    });
+  } else {
+    tabsWrap.classList.add("hidden");
+  }
+
+  const catFiltered = activeCategory === "All"
+    ? base
+    : base.filter(it => String(it.category || "").trim().toLowerCase() === activeCategory.toLowerCase());
+  const tokens = filterVal ? filterVal.split(/\\s+/).filter(Boolean) : [];
   const list = tokens.length
-    ? base.filter(it => {
+    ? catFiltered.filter(it => {
         const hay = (it.item_id + " " + it.category + " " + it.model_name + " " + it.specs + " " + it.stock_status).toLowerCase();
         return tokens.every(t => hay.includes(t));
       })
-    : base;
+    : catFiltered;
 
   titleEl.textContent = isSpecFiltered
     ? "Products Matching Specifications (" + list.length + ")"
     : "All Store Products (" + list.length + ")";
   subEl.textContent = isSpecFiltered
-    ? "Showing all catalog items matching \"" + lastSpecQuery + "\" · Prices Excl. GST"
-    : "Live catalog from the store dataset · All prices shown before GST";
+    ? "Matching specs for \\"" + lastSpecQuery + "\\" · Prices Excl. GST"
+    : "Live store inventory · Every SKU displayed below before GST";
   showAllBtn.classList.toggle("hidden", !isSpecFiltered);
   if (isSpecFiltered) showAllBtn.textContent = "Show All Products (" + catalogItems.length + ")";
 
   grid.innerHTML = "";
   if (!catalogItems.length) {
-    grid.appendChild(el("div", "color:#64748b;font-size:13px;", "No catalog uploaded yet. Store owner can upload a .csv or .xlsx inventory sheet in Admin."));
+    const emptyBox = el("div", "grid-column:1/-1;background:#fff;border:1px dashed #cbd5e1;border-radius:16px;padding:36px 20px;text-align:center;");
+    emptyBox.append(
+      el("div", "font-weight:700;font-size:14px;color:#0f172a;margin-bottom:6px;", "No store catalog uploaded yet"),
+      el("div", "font-size:12.5px;color:#64748b;margin-bottom:14px;", "Every SKU from your store dataset will appear here automatically once uploaded in Admin.")
+    );
+    const btn = el("button", "font-size:12px;", "Upload Catalog in Admin");
+    btn.className = "dark";
+    btn.onclick = () => showTab("admin");
+    emptyBox.appendChild(btn);
+    grid.appendChild(emptyBox);
     return;
   }
   if (!list.length) {
-    grid.appendChild(el("div", "color:#64748b;font-size:13px;", "No products match your filter."));
+    grid.appendChild(el("div", "grid-column:1/-1;background:#fff;border:1px dashed #cbd5e1;border-radius:16px;padding:28px;text-align:center;color:#64748b;font-size:13px;", "No products match your filter."));
     return;
   }
   list.forEach(it => {
-    const card = el("div", "background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;padding:12px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;font-size:12px;");
+    const isSel = selectedItemIds.includes(it.item_id);
+    const card = document.createElement("div");
+    card.className = "sku-card" + (isSel ? " selected" : "");
     const top = el("div", "");
+    const meta = el("div", "display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;margin-bottom:6px;");
+    const sLow = String(it.stock_status || "").toLowerCase();
+    const sColor = sLow.includes("out") ? "#b91c1c" : (sLow.includes("demand") || sLow.includes("order")) ? "#b45309" : "#15803d";
+    const catSpan = el("span", "color:#64748b;font-weight:500;", it.category + " · ");
+    catSpan.appendChild(el("span", "color:" + sColor + ";font-weight:600;", it.stock_status));
+    meta.append(catSpan, el("span", "font-family:var(--font-mono);color:#64748b;", it.item_id));
     top.append(
-      el("div", "color:#64748b;margin-bottom:4px;", it.category + " · " + it.stock_status + " · " + it.item_id),
-      el("div", "font-weight:700;font-size:13px;color:#0f172a;margin-bottom:4px;", it.model_name),
-      el("div", "color:#475569;line-height:1.4;", it.specs)
+      meta,
+      el("div", "font-weight:700;font-size:15px;color:#0f172a;margin-bottom:8px;line-height:1.3;", it.model_name),
+      el("div", "font-size:12px;color:#475569;line-height:1.45;padding-top:8px;border-top:1px solid #f1f5f9;", it.specs)
     );
-    const bot = el("div", "display:flex;justify-content:space-between;align-items:center;gap:6px;border-top:1px solid #e2e8f0;padding-top:8px;");
-    bot.append(el("strong", "", fmtInr(it.selling_price) + " (Excl. GST)"));
+    const bot = el("div", "display:flex;justify-content:space-between;align-items:center;gap:8px;border-top:1px solid #f1f5f9;padding-top:12px;");
+    const priceWrap = el("div", "");
+    priceWrap.append(
+      el("div", "font-weight:700;font-size:15px;color:#0f172a;font-variant-numeric:tabular-nums;", fmtInr(it.selling_price)),
+      el("div", "font-size:11px;color:#64748b;", "Before GST")
+    );
     const btns = el("div", "display:flex;gap:6px;");
-    const simBtn = el("button", "font-size:11px;padding:5px 8px;", "Similar Specs");
+    const simBtn = el("button", "font-size:11.5px;padding:6px 10px;background:#f8fafc;", "Similar Specs");
     simBtn.onclick = () => sendQuick("Show products with the same specifications as " + it.model_name + " (" + it.specs + ") and calculate GST for " + it.item_id);
-    const qBtn = el("button", "font-size:11px;padding:5px 8px;", "Get GST Quote");
-    qBtn.className = "primary";
-    qBtn.onclick = () => sendQuick("Calculate GST total and prepare quotation for " + it.item_id);
-    btns.append(simBtn, qBtn);
-    bot.appendChild(btns);
+    const selBtn = el("button", "font-size:11.5px;padding:6px 12px;", isSel ? "✓ Selected" : "Select");
+    selBtn.className = isSel ? "primary" : "dark";
+    selBtn.onclick = () => toggleSelect(it.item_id);
+    btns.append(simBtn, selBtn);
+    bot.append(priceWrap, btns);
     card.append(top, bot);
     grid.appendChild(card);
   });
-}
-
-function fmtInr(v) {
-  return "₹" + Number(v || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-}
-
-function el(tag, css, text) {
-  const node = document.createElement(tag);
-  if (css) node.style.cssText = css;
-  if (text !== undefined && text !== null) node.textContent = String(text);
-  return node;
 }
 
 function renderQuote(q) {
@@ -1085,50 +1821,68 @@ function renderQuote(q) {
   const box = document.getElementById("quoteBox");
   box.innerHTML = "";
   if (!q) {
-    box.textContent = "No quotation generated yet. Share your requirements along with your name and phone number to view your formatted quotation document here.";
+    const empty = el("div", "flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:36px 16px;border-top:1px solid #f1f5f9;");
+    empty.append(
+      el("div", "font-weight:700;font-size:13.5px;color:#1e293b;margin-bottom:6px;", "No quotation generated yet"),
+      el("div", "font-size:12px;color:#64748b;line-height:1.55;max-width:260px;", "Select items from the catalog or advisor, then share your name and phone number. Your official quotation sheet will render here.")
+    );
+    box.appendChild(empty);
     return;
   }
 
-  const doc = el("div", "border:1px solid #cbd5e1;border-radius:10px;padding:14px;background:#fff;color:#0f172a;font-size:12px;");
-  const top = el("div", "border-bottom:1px solid #cbd5e1;padding-bottom:10px;margin-bottom:10px;");
-  const hdrRow = el("div", "display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;");
-  hdrRow.append(el("strong", "font-size:13px;", "OFFICIAL SALES QUOTATION"), el("span", "font-family:monospace;color:#475569;", q.quote_id));
-  top.append(hdrRow, el("div", "font-weight:700;", q.store_name), el("div", "color:#64748b;", q.store_location_gstin));
-  top.append(el("div", "color:#475569;margin-top:4px;font-size:11px;", "Issued: " + q.issued_at + " · Valid Until: " + q.valid_until + " (" + q.validity_days + "d)"));
-  doc.appendChild(top);
+  const sheet = document.createElement("div");
+  sheet.className = "quote-sheet";
+  const hdr = document.createElement("div");
+  hdr.className = "quote-sheet-hdr";
+  hdr.append(
+    el("div", "font-size:10px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#94a3b8;", "Official Sales Quotation"),
+    el("div", "margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid rgba(148,163,184,0.3);", "")
+  );
+  hdr.lastChild.className = "quote-sheet-id";
+  hdr.lastChild.textContent = q.quote_id;
+  hdr.append(
+    el("div", "font-size:13.5px;font-weight:600;color:#fff;", q.store_name),
+    el("div", "font-size:11px;color:#cbd5e1;margin-top:2px;", q.store_location_gstin)
+  );
+  sheet.appendChild(hdr);
 
-  const meta = el("div", "border-bottom:1px solid #e2e8f0;padding-bottom:8px;margin-bottom:10px;");
-  meta.append(el("div", "margin-bottom:4px;", "Customer: " + q.customer_name + " · " + q.customer_phone));
+  const body = document.createElement("div");
+  body.className = "quote-sheet-body";
+  const meta = el("div", "border-bottom:1px solid #e2e8f0;padding-bottom:10px;margin-bottom:12px;display:flex;flex-direction:column;gap:5px;");
+  meta.append(
+    el("div", "font-size:11px;color:#64748b;", "Issued: " + q.issued_at + " · Valid Until: " + q.valid_until + " (" + q.validity_days + "d)"),
+    el("div", "font-weight:600;color:#0f172a;", q.customer_name + " · " + q.customer_phone)
+  );
   const statusColor = q.status === "Approved" ? "#15803d" : q.status === "Paid" ? "#1d4ed8" : q.status === "Rejected" ? "#b91c1c" : "#b45309";
   const statusText = q.status === "Approved" ? "Vendor Approved · Ready for Payment" : q.status === "Paid" ? "Payment Completed" : q.status === "Rejected" ? "Declined by Vendor" : "Pending Vendor Approval";
   meta.append(el("div", "font-weight:700;color:" + statusColor + ";", "Order Status: " + statusText));
   if (q.approved_at) meta.append(el("div", "color:#64748b;font-size:11px;", "Approved At: " + q.approved_at));
-  if (q.payment_ref) meta.append(el("div", "color:#1d4ed8;font-size:11px;", "Payment Ref: " + q.payment_ref + " (" + (q.payment_method || "") + ")"));
-  doc.appendChild(meta);
+  if (q.payment_ref) meta.append(el("div", "color:#1d4ed8;font-size:11px;font-weight:600;", "Payment Ref: " + q.payment_ref + " (" + (q.payment_method || "") + ")"));
+  body.appendChild(meta);
 
-  const tbl = el("table", "width:100%;border-collapse:collapse;margin-bottom:10px;font-size:11px;");
+  const tbl = el("table", "width:100%;border-collapse:collapse;margin-bottom:12px;font-size:11px;");
   const thead = document.createElement("thead");
   const hr = document.createElement("tr");
-  ["Item", "Qty", "Excl. GST"].forEach((h, i) => hr.appendChild(el("th", i > 0 ? "text-align:right;" : "", h)));
+  ["Hardware Item", "Qty", "Excl. GST"].forEach((h, i) => hr.appendChild(el("th", "border-bottom:1px solid #e2e8f0;padding:6px 4px;color:#64748b;" + (i > 0 ? "text-align:right;" : "text-align:left;"), h)));
   thead.appendChild(hr);
   tbl.appendChild(thead);
   const tbody = document.createElement("tbody");
   (q.items || []).forEach(it => {
     const tr = document.createElement("tr");
-    const td1 = document.createElement("td");
-    td1.append(el("div", "font-weight:700;", it.model_name), el("div", "color:#64748b;", it.item_id + " · " + it.stock_status + " · " + it.specs));
-    const td2 = el("td", "text-align:right;", it.quantity);
-    const td3 = el("td", "text-align:right;white-space:nowrap;", fmtInr(it.line_total_excl_gst));
+    const td1 = el("td", "padding:7px 4px;border-bottom:1px solid #f1f5f9;vertical-align:top;");
+    td1.append(el("div", "font-weight:600;color:#0f172a;", it.model_name), el("div", "color:#64748b;", it.item_id + " · " + it.stock_status), el("div", "color:#64748b;", it.specs));
+    const td2 = el("td", "padding:7px 4px;border-bottom:1px solid #f1f5f9;text-align:right;vertical-align:top;", it.quantity);
+    const td3 = el("td", "padding:7px 4px;border-bottom:1px solid #f1f5f9;text-align:right;vertical-align:top;white-space:nowrap;font-weight:600;", fmtInr(it.line_total_excl_gst));
     tr.append(td1, td2, td3);
     tbody.appendChild(tr);
   });
   tbl.appendChild(tbody);
-  doc.appendChild(tbl);
+  body.appendChild(tbl);
 
-  const totals = el("div", "border-top:1px solid #e2e8f0;padding-top:8px;");
+  const totals = el("div", "border-top:1px solid #e2e8f0;padding-top:10px;");
   const addTot = (label, val, bold) => {
-    const r = el("div", "display:flex;justify-content:space-between;margin-bottom:3px;" + (bold ? "font-weight:700;font-size:13px;border-top:1px solid #e2e8f0;padding-top:5px;margin-top:4px;" : "color:#475569;"));
-    r.append(el("span", "", label), el("span", "", val));
+    const r = el("div", "display:flex;justify-content:space-between;margin-bottom:4px;" + (bold ? "font-weight:700;font-size:13.5px;border-top:1px solid #e2e8f0;padding-top:6px;margin-top:6px;color:#0f172a;" : "color:#475569;"));
+    r.append(el("span", "", label), el("span", "font-family:var(--font-mono);", val));
     totals.appendChild(r);
   };
   addTot("Subtotal (Before GST)", fmtInr(q.subtotal_excl_gst));
@@ -1136,51 +1890,59 @@ function renderQuote(q) {
   addTot("Taxable Value", fmtInr(q.taxable_amount_excl_gst));
   addTot("GST (" + Number(q.gst_rate_percent).toFixed(1) + "%)", fmtInr(q.gst_amount));
   addTot("Grand Total (Incl. GST)", fmtInr(q.grand_total_incl_gst), true);
-  doc.appendChild(totals);
-  doc.appendChild(el("div", "margin-top:8px;color:#64748b;font-size:11px;", "On-Demand Advance (" + Number(q.advance_percent).toFixed(0) + "%): " + fmtInr(q.advance_amount) + ". All item prices are before GST."));
-  box.appendChild(doc);
+  body.appendChild(totals);
+  body.appendChild(el("div", "margin-top:10px;padding-top:8px;border-top:1px solid #f1f5f9;color:#64748b;font-size:11px;line-height:1.45;", "On-Demand Advance (" + Number(q.advance_percent).toFixed(0) + "%): " + fmtInr(q.advance_amount) + ". All item prices are before GST."));
+  sheet.appendChild(body);
+  box.appendChild(sheet);
 
-  const actions = el("div", "display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;");
-  const printBtn = el("button", "", "Print / Save PDF");
+  const actions = el("div", "display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;");
+  actions.className = "no-print";
+  const printBtn = el("button", "flex:1;background:#f1f5f9;font-size:12px;", "Print / Save PDF");
   printBtn.onclick = () => window.print();
   actions.appendChild(printBtn);
-  const openDoc = el("a", "", "");
+  const openDoc = el("a", "text-decoration:none;", "");
   openDoc.href = "/api/quote-doc/" + encodeURIComponent(q.quote_id);
   openDoc.target = "_blank";
   openDoc.rel = "noopener noreferrer";
-  openDoc.appendChild(el("button", "", "Open Full Document"));
+  openDoc.appendChild(el("button", "font-size:12px;", "Full View"));
   actions.appendChild(openDoc);
   if (q.status === "Pending Approval") {
-    const chkBtn = el("button", "", "Check Approval");
+    const chkBtn = el("button", "width:100%;font-size:12px;", "Check Approval");
     chkBtn.onclick = () => loadPublic();
     actions.appendChild(chkBtn);
   }
   box.appendChild(actions);
 
-  const gate = el("div", "margin-top:10px;padding:10px;border-radius:8px;border:1px solid #e2e8f0;background:#f8fafc;");
+  const gate = el("div", "margin-top:12px;padding:12px;border-radius:10px;border:1px solid #e2e8f0;background:#f8fafc;");
+  gate.className = "no-print";
   if (q.status === "Pending Approval") {
-    gate.appendChild(el("div", "color:#92400e;margin-bottom:8px;font-size:12px;", "Awaiting vendor approval. Payment unlocks once the Store Owner approves this order in Admin."));
-    const locked = el("button", "width:100%;background:#e2e8f0;color:#64748b;cursor:not-allowed;", "Proceed to Payment (Locked)");
+    gate.style.background = "rgba(254,243,199,0.55)";
+    gate.style.borderColor = "#fde68a";
+    gate.appendChild(el("div", "color:#92400e;margin-bottom:8px;font-size:12px;line-height:1.45;", "Awaiting vendor approval. Payment unlocks once the Store Owner approves this order in Admin."));
+    const locked = el("button", "width:100%;background:#e2e8f0;color:#64748b;border-color:#e2e8f0;", "Proceed to Payment (Locked)");
     locked.disabled = true;
     gate.appendChild(locked);
   } else if (q.status === "Rejected") {
+    gate.style.background = "#fef2f2";
+    gate.style.borderColor = "#fecaca";
     gate.appendChild(el("div", "color:#b91c1c;margin-bottom:8px;font-size:12px;", "Declined by vendor. Ask the AI advisor for another configuration."));
-    const locked = el("button", "width:100%;background:#e2e8f0;color:#64748b;cursor:not-allowed;", "Payment Unavailable");
+    const locked = el("button", "width:100%;background:#e2e8f0;color:#64748b;border-color:#e2e8f0;", "Payment Unavailable");
     locked.disabled = true;
     gate.appendChild(locked);
   } else if (q.status === "Approved") {
-    gate.appendChild(el("div", "color:#15803d;font-weight:700;margin-bottom:8px;font-size:12px;", "Vendor approved this order. Select payment method to complete checkout:"));
+    gate.style.background = "#ecfdf5";
+    gate.style.borderColor = "#a7f3d0";
+    gate.appendChild(el("div", "color:#065f46;font-weight:600;margin-bottom:8px;font-size:12px;", "Vendor approved this order. Select payment method to complete checkout:"));
     const sel = document.createElement("select");
-    sel.id = "payMethodSelect";
     sel.style.marginBottom = "8px";
-    ["UPI", "Card", "Bank Transfer"].forEach(m => {
+    [["UPI", "UPI (GPay / PhonePe / BHIM)"], ["Card", "Credit / Debit Card"], ["Bank Transfer", "NEFT / IMPS Bank Transfer"]].forEach(([val, lbl]) => {
       const opt = document.createElement("option");
-      opt.value = m;
-      opt.textContent = m;
+      opt.value = val;
+      opt.textContent = lbl;
       sel.appendChild(opt);
     });
     const payMsg = el("div", "color:#dc2626;font-size:12px;margin-bottom:6px;");
-    const payBtn = el("button", "width:100%;", "Proceed to Payment · " + fmtInr(q.grand_total_incl_gst));
+    const payBtn = el("button", "width:100%;", "Confirm & Pay " + fmtInr(q.grand_total_incl_gst));
     payBtn.className = "primary";
     payBtn.onclick = async () => {
       payMsg.textContent = "";
@@ -1192,66 +1954,216 @@ function renderQuote(q) {
       });
       const d = await r.json();
       if (!r.ok) { payMsg.textContent = d.error || "Payment failed."; payBtn.disabled = false; return; }
-      renderQuote(d.quote);
+      renderCurrentChatQuote(d.quote);
     };
     gate.append(sel, payMsg, payBtn);
   } else if (q.status === "Paid") {
-    gate.appendChild(el("div", "color:#1d4ed8;font-weight:700;font-size:12px;", "Payment Confirmed · Ref " + q.payment_ref + " (" + q.payment_method + ")"));
+    gate.style.background = "#eff6ff";
+    gate.style.borderColor = "#bfdbfe";
+    gate.appendChild(el("div", "color:#1e40af;font-weight:700;font-size:12px;", "Payment Confirmed · Ref " + q.payment_ref + " (" + q.payment_method + ")"));
   }
   box.appendChild(gate);
 }
 
+function renderCurrentChatQuote(q) {
+  if (q && q.quote_id === dismissedQuoteId) {
+    renderQuote(null);
+    return;
+  }
+  if (q) dismissedQuoteId = null;
+  renderQuote(q);
+}
+
+function appendFormattedInline(parent, text) {
+  const re = /(\\*\\*[^*]+\\*\\*|`[^`]+`)/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    if (tok.startsWith("**") && tok.endsWith("**")) {
+      const b = document.createElement("strong");
+      b.textContent = tok.slice(2, -2);
+      parent.appendChild(b);
+    } else if (tok.startsWith("`") && tok.endsWith("`")) {
+      const c = document.createElement("code");
+      c.textContent = tok.slice(1, -1);
+      parent.appendChild(c);
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+}
+
+function renderSafeMarkdown(container, content) {
+  const lines = String(content || "").split(/\\r?\\n/);
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i].trim();
+    if (!line) { i++; continue; }
+    if (/^[-*]\\s+/.test(line)) {
+      const ul = document.createElement("ul");
+      while (i < lines.length && /^[-*]\\s+/.test(lines[i].trim())) {
+        const li = document.createElement("li");
+        appendFormattedInline(li, lines[i].trim().replace(/^[-*]\\s+/, ""));
+        ul.appendChild(li);
+        i++;
+      }
+      container.appendChild(ul);
+      continue;
+    }
+    if (/^\\d+\\.\\s+/.test(line)) {
+      const ol = document.createElement("ol");
+      while (i < lines.length && /^\\d+\\.\\s+/.test(lines[i].trim())) {
+        const li = document.createElement("li");
+        appendFormattedInline(li, lines[i].trim().replace(/^\\d+\\.\\s+/, ""));
+        ol.appendChild(li);
+        i++;
+      }
+      container.appendChild(ol);
+      continue;
+    }
+    if (line.startsWith("|") && i + 1 < lines.length && /^\\|[\\s:-]+(\\|[\\s:-]+)+\\|?$/.test(lines[i + 1].trim())) {
+      const parseRow = r => r.trim().replace(/^\\|/, "").replace(/\\|$/, "").split("|").map(c => c.trim());
+      const headers = parseRow(line);
+      i += 2;
+      const tbl = document.createElement("table");
+      const thead = document.createElement("thead");
+      const thr = document.createElement("tr");
+      headers.forEach(h => { const th = document.createElement("th"); appendFormattedInline(th, h); thr.appendChild(th); });
+      thead.appendChild(thr);
+      tbl.appendChild(thead);
+      const tbody = document.createElement("tbody");
+      while (i < lines.length && lines[i].trim().startsWith("|")) {
+        const tr = document.createElement("tr");
+        const cells = parseRow(lines[i]);
+        headers.forEach((_, ci) => { const td = document.createElement("td"); appendFormattedInline(td, cells[ci] || ""); tr.appendChild(td); });
+        tbody.appendChild(tr);
+        i++;
+      }
+      tbl.appendChild(tbody);
+      container.appendChild(tbl);
+      continue;
+    }
+    const p = document.createElement("p");
+    appendFormattedInline(p, line);
+    container.appendChild(p);
+    i++;
+  }
+}
+
+function resetChat() {
+  if (currentQuote && currentQuote.quote_id) {
+    dismissedQuoteId = currentQuote.quote_id;
+  }
+  history = [];
+  selectedItemIds = [];
+  activeSpecMatches = null;
+  lastSpecQuery = "";
+  updateSelectionBar();
+  renderChat();
+  renderCatalog();
+  renderQuote(null);
+}
+
 function renderChat() {
   const log = document.getElementById("chatLog");
+  document.getElementById("newChatBtn").classList.toggle("hidden", history.length === 0);
   log.innerHTML = "";
-  history.forEach((m, idx) => {
-    const div = document.createElement("div");
-    div.className = "msg " + m.role;
-    div.textContent = m.content;
-    log.appendChild(div);
+  if (!history.length && !isSending) {
+    const empty = document.createElement("div");
+    empty.className = "empty-advisor";
+    empty.append(
+      el("div", "", "AI"),
+      el("h3", "", hasDatasetGlobal ? "How can we help configure your system today?" : "Store catalog is currently being updated"),
+      el("p", "", hasDatasetGlobal
+        ? "Describe your target specifications, use case, or budget below. Matching store inventory and exact GST calculations appear instantly."
+        : "The store owner has not uploaded an inventory sheet yet. Switch to Store Owner Setup (Admin) to upload a .csv or .xlsx catalog.")
+    );
+    empty.children[0].className = "empty-icon";
+    empty.children[1].className = "empty-title";
+    empty.children[2].className = "empty-desc";
+    const steps = document.createElement("div");
+    steps.className = "steps-grid";
+    [
+      ["01 · Ask Specs", "Share your budget, processor, RAM, or PC build goal."],
+      ["02 · Compare SKUs", "Review matching stock options and GST totals side by side."],
+      ["03 · Official Quote", "Provide name & phone to generate an approved GST quotation."]
+    ].forEach(([tag, desc]) => {
+      const col = document.createElement("div");
+      const t = el("div", "", tag); t.className = "step-tag";
+      const d = el("p", "", desc); d.className = "step-text";
+      col.append(t, d);
+      steps.appendChild(col);
+    });
+    empty.appendChild(steps);
+    log.appendChild(empty);
+    return;
+  }
 
-    if (m.role === "assistant" && Array.isArray(m.options) && m.options.length) {
-      const optWrap = document.createElement("div");
-      optWrap.style.cssText = "display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-bottom:10px;";
+  history.forEach((m, idx) => {
+    if (m.role === "user") {
+      const row = document.createElement("div");
+      row.className = "msg-row-user";
+      const bubble = document.createElement("div");
+      bubble.className = "msg-user";
+      bubble.textContent = m.content;
+      row.appendChild(bubble);
+      log.appendChild(row);
+      return;
+    }
+
+    const bubble = document.createElement("div");
+    bubble.className = "msg-assistant";
+    if (m.isError) {
+      bubble.style.borderColor = "#fecaca";
+      bubble.style.background = "#fef2f2";
+      bubble.style.color = "#b91c1c";
+      bubble.textContent = m.content;
+    } else {
+      renderSafeMarkdown(bubble, m.content);
+    }
+    log.appendChild(bubble);
+
+    if (Array.isArray(m.options) && m.options.length) {
+      log.appendChild(el("div", "font-size:12px;font-weight:500;color:#64748b;margin-top:4px;", "Matching Store Options (" + m.options.length + ") · Prices Excl. GST"));
+      const optWrap = el("div", "display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;");
       for (const opt of m.options) {
-        const card = document.createElement("div");
-        card.style.cssText = "background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:10px;font-size:12px;";
-        const meta = document.createElement("div");
-        meta.style.cssText = "color:#64748b;margin-bottom:4px;";
-        meta.textContent = opt.category + " · " + opt.stock_status + " · " + opt.item_id;
-        const title = document.createElement("div");
-        title.style.cssText = "font-weight:700;color:#0f172a;margin-bottom:4px;";
-        title.textContent = opt.model_name;
-        const specs = document.createElement("div");
-        specs.style.cssText = "color:#475569;margin-bottom:8px;";
-        specs.textContent = opt.specs;
-        const foot = document.createElement("div");
-        foot.style.cssText = "display:flex;justify-content:space-between;align-items:center;";
-        const price = document.createElement("strong");
-        price.textContent = "₹" + Number(opt.selling_price).toLocaleString("en-IN") + " (Excl. GST)";
-        const btn = document.createElement("button");
-        btn.textContent = "Get GST Quote";
-        btn.onclick = () => sendQuick("Calculate GST total and prepare quotation for " + opt.item_id);
-        foot.append(price, btn);
-        card.append(meta, title, specs, foot);
+        const isSel = selectedItemIds.includes(opt.item_id);
+        const card = el("div", "background:#fff;border:1px solid " + (isSel ? "#2563eb" : "#e2e8f0") + ";border-radius:12px;padding:12px;font-size:12px;display:flex;flex-direction:column;justify-content:space-between;gap:8px;");
+        const top = el("div", "");
+        top.append(
+          el("div", "color:#64748b;margin-bottom:4px;", opt.category + " · " + opt.stock_status + " · " + opt.item_id),
+          el("div", "font-weight:700;color:#0f172a;font-size:13.5px;margin-bottom:4px;", opt.model_name),
+          el("div", "color:#475569;line-height:1.4;", opt.specs)
+        );
+        const foot = el("div", "display:flex;justify-content:space-between;align-items:center;border-top:1px solid #f1f5f9;padding-top:8px;");
+        const pr = el("div", "");
+        pr.append(el("div", "font-weight:700;color:#0f172a;", fmtInr(opt.selling_price)), el("div", "font-size:11px;color:#64748b;", "Before GST"));
+        const btn = el("button", "font-size:11.5px;padding:5px 10px;", isSel ? "✓ Selected" : "Select Option");
+        btn.className = isSel ? "primary" : "";
+        btn.onclick = () => toggleSelect(opt.item_id);
+        foot.append(pr, btn);
+        card.append(top, foot);
         optWrap.appendChild(card);
       }
       log.appendChild(optWrap);
     }
 
-    if (m.role === "assistant" && idx === history.length - 1 && Array.isArray(m.actions) && m.actions.length) {
-      const actWrap = document.createElement("div");
-      actWrap.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;";
+    if (idx === history.length - 1 && Array.isArray(m.actions) && m.actions.length) {
+      const actWrap = el("div", "display:flex;gap:6px;flex-wrap:wrap;");
       for (const act of m.actions) {
-        const btn = document.createElement("button");
-        btn.textContent = act;
-        btn.style.cssText = "font-size:12px;border-color:#93c5fd;background:#eff6ff;color:#1d4ed8;";
+        const btn = el("button", "font-size:12px;padding:6px 10px;border-color:#bfdbfe;background:#fff;color:#1d4ed8;", act);
         btn.onclick = () => sendQuick(act);
         actWrap.appendChild(btn);
       }
       log.appendChild(actWrap);
     }
   });
+
+  if (isSending) {
+    log.appendChild(el("div", "align-self:flex-start;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:10px 14px;font-size:12px;font-weight:500;color:#475569;", "Checking live catalog & calculating GST pricing..."));
+  }
   log.scrollTop = log.scrollHeight;
 }
 
@@ -1261,37 +2173,53 @@ async function sendQuick(txt) {
 }
 
 async function sendChat() {
+  if (isSending) return;
   const inp = document.getElementById("chatInput");
   const msg = inp.value.trim();
   if (!msg) return;
   inp.value = "";
-  const prev = history.map(m => ({ role: m.role, content: m.content }));
+  const prev = history.filter(m => !m.isError).map(m => ({ role: m.role, content: m.content }));
   history.push({ role: "user", content: msg });
+  isSending = true;
+  document.getElementById("sendBtn").disabled = true;
   renderChat();
-  const res = await fetch("/api/chat", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message: msg, history: prev })
-  });
-  const d = await res.json();
-  const matched = d.matched_options || [];
-  history.push({
-    role: "assistant",
-    content: d.reply || d.error || "Error",
-    options: matched,
-    actions: d.suggested_actions || []
-  });
-  if (matched.length) {
-    activeSpecMatches = matched;
-    lastSpecQuery = msg;
-    renderCatalog();
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: msg, history: prev })
+    });
+    const d = await res.json();
+    if (!res.ok) {
+      history.push({ role: "assistant", content: d.error || "Unable to reach the AI Sales Advisor.", isError: true });
+    } else {
+      const matched = d.matched_options || [];
+      history.push({
+        role: "assistant",
+        content: d.reply || "Processed.",
+        options: matched,
+        actions: d.suggested_actions || []
+      });
+      if (matched.length) {
+        activeSpecMatches = matched;
+        lastSpecQuery = msg;
+        activeCategory = "All";
+        renderCatalog();
+      }
+      if (d.latest_quote) renderCurrentChatQuote(d.latest_quote);
+    }
+  } catch (err) {
+    history.push({ role: "assistant", content: "Request failed. Please check that the server is running.", isError: true });
+  } finally {
+    isSending = false;
+    document.getElementById("sendBtn").disabled = false;
+    renderChat();
   }
-  renderChat();
-  if (d.latest_quote) renderQuote(d.latest_quote);
 }
 
 async function unlockAdmin() {
   const pin = document.getElementById("pinInput").value;
+  document.getElementById("pinMsg").textContent = "";
   const res = await fetch("/api/admin/unlock", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1300,9 +2228,27 @@ async function unlockAdmin() {
   const d = await res.json();
   if (!res.ok) { document.getElementById("pinMsg").textContent = d.error; return; }
   adminToken = d.token;
+  document.getElementById("pinInput").value = "";
   document.getElementById("pinGate").classList.add("hidden");
   document.getElementById("adminPanel").classList.remove("hidden");
   await loadAdminState();
+}
+
+async function lockAdmin() {
+  if (adminToken) {
+    await fetch("/api/admin/lock", { method: "POST", headers: { "x-admin-token": adminToken } }).catch(() => {});
+  }
+  adminToken = "";
+  document.getElementById("adminPanel").classList.add("hidden");
+  document.getElementById("pinGate").classList.remove("hidden");
+}
+
+function updateAdminKpis(cfg, inv, quotes) {
+  document.getElementById("kpiSkus").textContent = String((inv || []).length);
+  document.getElementById("kpiMargin").textContent = (cfg ? cfg.default_margin_percent : 10) + "%";
+  document.getElementById("kpiGst").textContent = (cfg ? cfg.gst_rate_percent : 18) + "%";
+  const pending = (quotes || []).filter(q => (q.status || "Pending Approval") === "Pending Approval").length;
+  document.getElementById("kpiQuotes").textContent = pending + " / " + (quotes || []).length;
 }
 
 async function loadAdminState() {
@@ -1314,8 +2260,11 @@ async function loadAdminState() {
   document.getElementById("cfgGst").value = d.config.gst_rate_percent;
   document.getElementById("cfgDays").value = d.config.quote_validity_days;
   document.getElementById("cfgAdv").value = d.config.on_demand_advance_percent;
-  renderInvTable(d.inventory);
-  renderQuotesTable(d.quotes);
+  adminInventoryCache = d.inventory || [];
+  adminQuotesCache = d.quotes || [];
+  updateAdminKpis(d.config, adminInventoryCache, adminQuotesCache);
+  renderInvTable(adminInventoryCache);
+  renderQuotesTable(adminQuotesCache);
 }
 
 async function saveConfig() {
@@ -1339,7 +2288,9 @@ async function saveConfig() {
   }
   document.getElementById("cfgMsg").style.color = "#15803d";
   document.getElementById("cfgMsg").textContent = "Settings saved.";
-  renderInvTable(d.inventory);
+  adminInventoryCache = d.inventory || [];
+  updateAdminKpis(d.config, adminInventoryCache, adminQuotesCache);
+  renderInvTable(adminInventoryCache);
   loadPublic();
 }
 
@@ -1355,8 +2306,15 @@ function uploadDataset() {
       body: JSON.stringify({ filename: file.name, content_base64: base64 })
     });
     const d = await res.json();
-    document.getElementById("uploadMsg").textContent = res.ok ? d.message : d.error;
-    if (res.ok) { renderInvTable(d.inventory); loadPublic(); }
+    const msgEl = document.getElementById("uploadMsg");
+    msgEl.style.color = res.ok ? "#15803d" : "#dc2626";
+    msgEl.textContent = res.ok ? d.message : d.error;
+    if (res.ok) {
+      adminInventoryCache = d.inventory || [];
+      document.getElementById("kpiSkus").textContent = String(adminInventoryCache.length);
+      renderInvTable(adminInventoryCache);
+      loadPublic();
+    }
   };
   reader.readAsDataURL(file);
 }
@@ -1364,36 +2322,49 @@ function uploadDataset() {
 async function refreshQuotes() {
   const res = await fetch("/api/admin/quotes", { headers: { "x-admin-token": adminToken } });
   const d = await res.json();
-  renderQuotesTable(d.quotes);
+  adminQuotesCache = d.quotes || [];
+  const pending = adminQuotesCache.filter(q => (q.status || "Pending Approval") === "Pending Approval").length;
+  document.getElementById("kpiQuotes").textContent = pending + " / " + adminQuotesCache.length;
+  renderQuotesTable(adminQuotesCache);
 }
 
 function renderInvTable(rows) {
   const tbl = document.getElementById("invTable");
   tbl.innerHTML = "";
-  if (!rows || !rows.length) {
+  const q = (document.getElementById("invSearch").value || "").trim().toLowerCase();
+  const list = q
+    ? (rows || []).filter(r => (r.item_id + " " + r.category + " " + r.model_name + " " + r.specs + " " + r.stock_status).toLowerCase().includes(q))
+    : (rows || []);
+  if (!list.length) {
     const tr = document.createElement("tr");
-    tr.appendChild(el("td", "", "No inventory uploaded yet."));
+    tr.appendChild(el("td", "color:#64748b;text-align:center;padding:24px;", (rows && rows.length) ? "No inventory items match your search." : "No inventory uploaded yet."));
     tbl.appendChild(tr);
     return;
   }
   const hr = document.createElement("tr");
-  ["ID", "Category", "Model", "Specs", "Buy Price", "Margin %", "Selling Price (Excl GST)", "Stock"].forEach(h =>
-    hr.appendChild(el("th", "", h))
-  );
+  [
+    ["Item ID", false], ["Category", false], ["Model", false], ["Specs", false],
+    ["Buy Price (Private)", true], ["Margin % (Private)", true], ["Selling Price (Excl. GST)", false], ["Stock Status", false]
+  ].forEach(([h, priv]) => {
+    const th = el("th", "", h);
+    if (priv) th.className = "priv";
+    hr.appendChild(th);
+  });
   tbl.appendChild(hr);
-  rows.forEach(r => {
+  list.forEach(r => {
     const tr = document.createElement("tr");
-    const sellTd = document.createElement("td");
-    sellTd.appendChild(el("strong", "", "₹" + r.selling_price));
+    const buyTd = el("td", "font-family:var(--font-mono);", fmtInr(r.buy_price)); buyTd.className = "priv";
+    const mrgTd = el("td", "font-family:var(--font-mono);", Number(r.effective_margin_percent).toFixed(1) + "%"); mrgTd.className = "priv";
+    const sellTd = el("td", "font-family:var(--font-mono);font-weight:700;", fmtInr(r.selling_price));
     tr.append(
-      el("td", "font-family:monospace;", r.item_id),
+      el("td", "font-family:var(--font-mono);font-weight:600;white-space:nowrap;", r.item_id),
       el("td", "", r.category),
-      el("td", "", r.model_name),
-      el("td", "", r.specs),
-      el("td", "", "₹" + r.buy_price),
-      el("td", "", r.effective_margin_percent + "%"),
+      el("td", "font-weight:600;", r.model_name),
+      el("td", "color:#475569;", r.specs),
+      buyTd,
+      mrgTd,
       sellTd,
-      el("td", "", r.stock_status)
+      el("td", "white-space:nowrap;", r.stock_status)
     );
     tbl.appendChild(tr);
   });
@@ -1408,40 +2379,55 @@ async function decideQuote(quoteId, action) {
 }
 
 function renderQuotesTable(rows) {
+  const tabsWrap = document.getElementById("quoteFilterTabs");
+  tabsWrap.innerHTML = "";
+  ["All", "Pending Approval", "Approved", "Paid", "Rejected"].forEach(st => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cat-tab" + (activeQuoteFilter === st ? " active" : "");
+    btn.textContent = st;
+    btn.onclick = () => { activeQuoteFilter = st; renderQuotesTable(adminQuotesCache); };
+    tabsWrap.appendChild(btn);
+  });
+
   const tbl = document.getElementById("quotesTable");
   tbl.innerHTML = "";
-  if (!rows || !rows.length) {
+  const list = activeQuoteFilter === "All"
+    ? (rows || [])
+    : (rows || []).filter(r => (r.status || "Pending Approval") === activeQuoteFilter);
+  if (!list.length) {
     const tr = document.createElement("tr");
-    tr.appendChild(el("td", "", "No quotes logged yet."));
+    tr.appendChild(el("td", "color:#64748b;text-align:center;padding:24px;", (rows && rows.length) ? ("No quotations with status \\"" + activeQuoteFilter + "\\".") : "No quotes logged yet."));
     tbl.appendChild(tr);
     return;
   }
   const hr = document.createElement("tr");
   ["Quote ID", "Customer", "Items", "Grand Total", "Valid Until", "Order Status", "Action"].forEach(h => hr.appendChild(el("th", "", h)));
   tbl.appendChild(hr);
-  rows.forEach(r => {
+  list.forEach(r => {
     const tr = document.createElement("tr");
     const status = r.status || "Pending Approval";
+    const sColor = status === "Approved" ? "#15803d" : status === "Paid" ? "#1d4ed8" : status === "Rejected" ? "#b91c1c" : "#b45309";
     tr.append(
-      el("td", "font-family:monospace;", r.quote_id),
+      el("td", "font-family:var(--font-mono);font-weight:600;white-space:nowrap;", r.quote_id),
       el("td", "", r.customer_name + " (" + r.customer_phone + ")"),
       el("td", "", r.items),
-      el("td", "", "₹" + r.grand_total),
-      el("td", "", r.valid_until),
-      el("td", "font-weight:600;", status + (r.payment_ref ? " · " + r.payment_ref : ""))
+      el("td", "font-family:var(--font-mono);font-weight:600;white-space:nowrap;", fmtInr(r.grand_total)),
+      el("td", "white-space:nowrap;", r.valid_until),
+      el("td", "font-weight:600;color:" + sColor + ";", status + (r.payment_ref ? " · " + r.payment_ref : ""))
     );
     const actTd = document.createElement("td");
     const docLink = document.createElement("a");
     docLink.href = "/api/quote-doc/" + encodeURIComponent(r.quote_id);
     docLink.target = "_blank";
     docLink.rel = "noopener noreferrer";
-    docLink.textContent = "Document";
-    docLink.style.marginRight = "8px";
+    docLink.textContent = "View Document";
+    docLink.style.cssText = "color:#1d4ed8;font-weight:600;text-decoration:none;margin-right:8px;";
     actTd.appendChild(docLink);
     if (status === "Pending Approval") {
-      const appBtn = el("button", "background:#15803d;color:#fff;border-color:#15803d;margin-right:6px;", "Approve Order");
+      const appBtn = el("button", "background:#15803d;color:#fff;border-color:#15803d;padding:5px 10px;font-size:11.5px;margin-right:6px;", "Approve Order");
       appBtn.onclick = () => decideQuote(r.quote_id, "approve");
-      const rejBtn = el("button", "color:#b91c1c;border-color:#fca5a5;", "Decline");
+      const rejBtn = el("button", "color:#b91c1c;border-color:#fecaca;background:#fef2f2;padding:5px 10px;font-size:11.5px;", "Decline");
       rejBtn.onclick = () => decideQuote(r.quote_id, "reject");
       actTd.append(appBtn, rejBtn);
     }
@@ -1499,11 +2485,23 @@ class RetailRequestHandler(BaseHTTPRequestHandler):
                     "store_name": cfg["store_name"],
                     "store_location_gstin": cfg["store_location_gstin"],
                     "gst_rate_percent": cfg["gst_rate_percent"],
+                    "quote_validity_days": cfg["quote_validity_days"],
+                    "on_demand_advance_percent": cfg["on_demand_advance_percent"],
                     "item_count": len(inv),
                     "catalog_items": catalog_items,
                     "latest_quote": STORE.get_latest_quote(),
                 },
             )
+            return
+
+        if parsed.path == "/api/admin/template":
+            tpl = b"item_id,category,model_name,specs,buy_price,margin_percent,stock_status\n"
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="inventory_template.csv"')
+            self.send_header("Content-Length", str(len(tpl)))
+            self.end_headers()
+            self.wfile.write(tpl)
             return
 
         if parsed.path.startswith("/api/quote-doc/"):
@@ -1572,6 +2570,13 @@ class RetailRequestHandler(BaseHTTPRequestHandler):
             token = secrets.token_hex(24)
             STORE.admin_tokens.add(token)
             self._send_json(HTTPStatus.OK, {"unlocked": True, "token": token})
+            return
+
+        if parsed.path == "/api/admin/lock":
+            token = self.headers.get("x-admin-token", "").strip()
+            if token:
+                STORE.admin_tokens.discard(token)
+            self._send_json(HTTPStatus.OK, {"unlocked": False})
             return
 
         if parsed.path == "/api/admin/config":

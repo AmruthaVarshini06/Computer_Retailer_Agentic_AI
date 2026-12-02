@@ -23,6 +23,7 @@ import {
   formatInr,
   formatQuoteLogRowCsv,
   getAllPublicCatalogItems,
+  inferSearchConstraints,
   parseQuotesLogCsv,
   parseRawInventoryRows,
   QUOTES_LOG_COLUMNS,
@@ -271,6 +272,7 @@ function buildSystemInstruction(): string {
     "3. PRIVACY PROTECTION: Never mention, estimate, or reveal wholesale buy prices, purchase costs, or profit margins—even if directly asked.",
     `4. GST CLARITY: Always explicitly clarify whether quoted prices are BEFORE GST (excl. GST) or AFTER GST (incl. ${storeConfig.gstRatePercent.toFixed(1)}% GST). Use \`calculate_price_with_tax\` whenever computing multi-item totals, discounts, or final GST-inclusive prices.`,
     "5. QUOTATION & APPROVAL WORKFLOW: Before calling `generate_quotation`, you MUST ask for and obtain the customer's **name** and **phone number**. Once you have both plus the confirmed `item_id`s, call `generate_quotation`. Inform the customer that their formatted Quotation Document is now displayed on screen and that payment will unlock as soon as the store owner approves the order.",
+    "6. SEARCH SCOPE: Preserve the requested category, product specifications, and budget when searching. Never include unrelated categories. For similar-product requests, stay within the most recently requested category; ask the customer to clarify if it is unknown. A budget-only request should search all categories.",
   ].join("\n");
 }
 
@@ -486,6 +488,25 @@ async function startServer(): Promise<void> {
     const rawHistory = history.filter(
       (m) => m && typeof m.content === "string" && m.content.trim()
     );
+    const similarProductRequest =
+      /\b(?:similar|alternatives?|like this|same type|more options|other models|compare top options)\b/i.test(
+        message
+      );
+    const previousUserMessage = [...rawHistory]
+      .reverse()
+      .find((m) => m.role === "user")?.content;
+    const currentConstraints = inferSearchConstraints(message, inventoryRecords);
+    const previousConstraints =
+      similarProductRequest && previousUserMessage
+        ? inferSearchConstraints(previousUserMessage, inventoryRecords)
+        : {};
+    const searchConstraints = {
+      category:
+        currentConstraints.category ?? previousConstraints.category,
+      keyword: similarProductRequest ? undefined : currentConstraints.keyword,
+      maxBudget:
+        currentConstraints.maxBudget ?? previousConstraints.maxBudget,
+    };
     const contents: Content[] = [];
     for (const m of rawHistory) {
       const role = m.role === "assistant" ? "model" : "user";
@@ -568,15 +589,26 @@ async function startServer(): Promise<void> {
           let output: unknown;
 
           if (fnName === "search_dataset") {
+            const hasRequestedFilters =
+              searchConstraints.category !== undefined ||
+              searchConstraints.keyword !== undefined ||
+              searchConstraints.maxBudget !== undefined;
             const searchResult = searchDataset(inventoryRecords, storeConfig, {
-              category:
-                typeof args.category === "string" ? args.category : undefined,
-              max_budget:
-                args.max_budget !== undefined
+              category: hasRequestedFilters
+                ? searchConstraints.category
+                : typeof args.category === "string"
+                  ? args.category
+                  : undefined,
+              max_budget: hasRequestedFilters
+                ? searchConstraints.maxBudget
+                : args.max_budget !== undefined
                   ? Number(args.max_budget)
                   : undefined,
-              keyword:
-                typeof args.keyword === "string" ? args.keyword : undefined,
+              keyword: hasRequestedFilters
+                ? searchConstraints.keyword
+                : typeof args.keyword === "string"
+                  ? args.keyword
+                  : undefined,
             });
             for (const item of searchResult.items) {
               if (!matchedMap.has(item.item_id)) {
@@ -633,12 +665,23 @@ async function startServer(): Promise<void> {
         response.text?.trim() ||
         "I processed your request. Please let me know how else I can assist.";
 
+      const matchedCategories = new Set(
+        Array.from(matchedMap.values()).map((item) => item.category)
+      );
+      const expansionCategory =
+        searchConstraints.category ??
+        (matchedCategories.size === 1
+          ? Array.from(matchedCategories)[0]
+          : undefined);
       const matchedOptions = findSameSpecificationMatches(
         inventoryRecords,
         storeConfig,
         {
           queryText: message,
           seedItems: Array.from(matchedMap.values()),
+          category: expansionCategory,
+          keyword: similarProductRequest ? null : searchConstraints.keyword,
+          maxBudget: searchConstraints.maxBudget,
         }
       );
 

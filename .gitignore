@@ -7,3 +7,5 @@ coverage/
 .env*
 .env.example
 __pycache__/
+/inventory_data.csv
+/.inventory_data.csv.*.tmp

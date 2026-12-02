@@ -11,6 +11,7 @@ import {
   findSameSpecificationMatches,
   formatQuoteLogRowCsv,
   getAllPublicCatalogItems,
+  inferSearchConstraints,
   parseQuotesLogCsv,
   parseRawInventoryRows,
   QUOTES_LOG_COLUMNS,
@@ -279,6 +280,110 @@ test("findSameSpecificationMatches returns all products sharing identical specs 
   assert.deepEqual(
     specQueryMatches.map((x) => x.item_id).sort(),
     ["LP-101", "LP-102"]
+  );
+});
+
+test("inferSearchConstraints keeps category/spec and budget requests scoped", () => {
+  const { records } = parseRawInventoryRows([
+    {
+      item_id: "LP-1",
+      category: "Laptop",
+      model_name: "ThinkBook 14",
+      specs: "Intel Core i5 / 16GB RAM / 512GB NVMe",
+      buy_price: 40000,
+      margin_percent: 0,
+    },
+    {
+      item_id: "DT-1",
+      category: "Desktop",
+      model_name: "Office PC",
+      specs: "Intel Core i5 / 16GB RAM / 512GB NVMe",
+      buy_price: 35000,
+      margin_percent: 0,
+    },
+    {
+      item_id: "RAM-1",
+      category: "RAM",
+      model_name: "16GB DDR4 Kit",
+      specs: "16GB DDR4",
+      buy_price: 3000,
+      margin_percent: 0,
+    },
+  ]);
+
+  assert.deepEqual(inferSearchConstraints("laptops under ₹50,000", records), {
+    category: "Laptop",
+    keyword: "laptop",
+    maxBudget: 50000,
+  });
+  assert.deepEqual(inferSearchConstraints("ThinkBook 14 under 50k", records), {
+    category: "Laptop",
+    keyword: "thinkbook 14",
+    maxBudget: 50000,
+  });
+  assert.deepEqual(inferSearchConstraints("under 50k", records), {
+    category: undefined,
+    keyword: undefined,
+    maxBudget: 50000,
+  });
+  assert.deepEqual(inferSearchConstraints("16GB RAM under 50k", records), {
+    category: undefined,
+    keyword: "16gb ram",
+    maxBudget: 50000,
+  });
+});
+
+test("similar-product expansion stays in the requested category and budget", () => {
+  const cfg = createDefaultStoreConfig();
+  const { records } = parseRawInventoryRows([
+    {
+      item_id: "LP-1",
+      category: "Laptop",
+      model_name: "ThinkBook 14",
+      specs: "Intel Core i5 / 16GB RAM / 512GB NVMe",
+      buy_price: 40000,
+      margin_percent: 0,
+    },
+    {
+      item_id: "LP-2",
+      category: "Laptop",
+      model_name: "HP Pavilion 14",
+      specs: "Intel Core i5 / 16GB RAM / 512GB NVMe",
+      buy_price: 45000,
+      margin_percent: 0,
+    },
+    {
+      item_id: "LP-3",
+      category: "Laptop",
+      model_name: "Premium Laptop",
+      specs: "Intel Core i7 / 32GB RAM / 1TB NVMe",
+      buy_price: 55000,
+      margin_percent: 0,
+    },
+    {
+      item_id: "DT-1",
+      category: "Desktop",
+      model_name: "Office PC",
+      specs: "Intel Core i5 / 16GB RAM / 512GB NVMe",
+      buy_price: 35000,
+      margin_percent: 0,
+    },
+  ]);
+  const seed = getAllPublicCatalogItems(records, cfg).find(
+    (item) => item.item_id === "LP-1"
+  )!;
+
+  const similar = findSameSpecificationMatches(records, cfg, {
+    queryText: "similar products",
+    seedItems: [seed],
+    category: "Laptop",
+    keyword: null,
+    maxBudget: 50000,
+  });
+
+  assert.deepEqual(
+    similar.map((item) => item.item_id).sort(),
+    ["LP-1", "LP-2"]
   );
 });
 

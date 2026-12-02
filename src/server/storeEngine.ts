@@ -219,12 +219,21 @@ const SPEC_STOP_WORDS = new Set([
   "an",
   "and",
   "any",
+  "about",
+  "all",
+  "affordable",
+  "alternative",
+  "alternatives",
   "are",
+  "at",
   "available",
   "best",
+  "below",
+  "budget",
   "build",
   "can",
   "catalog",
+  "cheap",
   "compatible",
   "compare",
   "cost",
@@ -248,11 +257,18 @@ const SPEC_STOP_WORDS = new Set([
   "item",
   "items",
   "list",
+  "lakh",
+  "lakhs",
+  "less",
+  "like",
   "looking",
+  "max",
+  "maximum",
   "me",
   "model",
   "models",
   "much",
+  "most",
   "my",
   "name",
   "need",
@@ -272,6 +288,7 @@ const SPEC_STOP_WORDS = new Set([
   "quotation",
   "recommend",
   "same",
+  "similar",
   "search",
   "see",
   "select",
@@ -287,9 +304,17 @@ const SPEC_STOP_WORDS = new Set([
   "the",
   "this",
   "to",
+  "thousand",
   "under",
+  "up",
+  "upto",
   "upgrade",
   "upgrades",
+  "within",
+  "rupee",
+  "rupees",
+  "rs",
+  "inr",
   "want",
   "what",
   "which",
@@ -298,12 +323,170 @@ const SPEC_STOP_WORDS = new Set([
   "your",
 ]);
 
+export interface SearchQueryConstraints {
+  category?: string;
+  keyword?: string;
+  maxBudget?: number;
+}
+
+const CATEGORY_SYNONYMS: Record<string, string> = {
+  notebook: "laptop",
+  notebooks: "laptop",
+  pc: "desktop",
+  pcs: "desktop",
+  cpu: "processor",
+  cpus: "processor",
+  gpu: "graphics card",
+  gpus: "graphics card",
+};
+
+const BUDGET_QUERY_REGEX =
+  /\b(?:under|below|less\s+than|at\s+most|up\s+to|upto|within|max(?:imum)?(?:\s+budget)?(?:\s+(?:of|is))?|budget(?:\s+(?:of|is))?)\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d+)?)\s*(k|thousand|l|lakh|lakhs)?\b/i;
+
+function singularSearchToken(token: string): string {
+  if (token === "accessories") return "accessory";
+  if (token === "series" || token === "species") return token;
+  if (token.endsWith("ies") && token.length > 4) {
+    return `${token.slice(0, -3)}y`;
+  }
+  if (
+    token.endsWith("s") &&
+    !token.endsWith("ss") &&
+    !token.endsWith("ics") &&
+    token !== "graphics"
+  ) {
+    return token.slice(0, -1);
+  }
+  return token;
+}
+
+export function inferSearchConstraints(
+  queryText: string,
+  records: RawInventoryRecord[]
+): SearchQueryConstraints {
+  const budgetMatch = queryText.match(BUDGET_QUERY_REGEX);
+  const productQuery = queryText.replace(BUDGET_QUERY_REGEX, " ");
+  const queryTokens = normalizeSpecsString(productQuery)
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(singularSearchToken);
+  const queryTokenSet = new Set(queryTokens);
+  const categories = Array.from(
+    new Set(records.map((record) => record.category.trim()).filter(Boolean))
+  );
+  const matchedCategories = new Set<string>();
+
+  for (const category of categories) {
+    const categoryTokens = normalizeSpecsString(category)
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(singularSearchToken);
+    if (categoryTokens.length > 0 && categoryTokens.every((token) => queryTokenSet.has(token))) {
+      matchedCategories.add(category);
+    }
+  }
+
+  const categoryNames = new Map(
+    categories.map((category) => [
+      normalizeSpecsString(category)
+        .split(/\s+/)
+        .map(singularSearchToken)
+        .join(" "),
+      category,
+    ])
+  );
+  for (const [alias, target] of Object.entries(CATEGORY_SYNONYMS)) {
+    if (!queryTokenSet.has(alias)) continue;
+    const targetKey = normalizeSpecsString(target)
+      .split(/\s+/)
+      .map(singularSearchToken)
+      .join(" ");
+    const targetCategory = categoryNames.get(targetKey);
+    if (targetCategory) matchedCategories.add(targetCategory);
+  }
+
+  let category =
+    matchedCategories.size === 1 ? Array.from(matchedCategories)[0] : undefined;
+  const hasCapacitySpec = queryTokens.some(
+    (token) =>
+      /^\d+(?:gb|tb|mhz|ghz)$/.test(token) ||
+      ["ddr3", "ddr4", "ddr5"].includes(token)
+  );
+  if (
+    category &&
+    ["ram", "memory", "storage", "ssd", "hdd"].includes(
+      normalizeSpecsString(category)
+    ) &&
+    hasCapacitySpec
+  ) {
+    category = undefined;
+  }
+
+  const catalogTokens = new Set(
+    records
+      .flatMap((record) => [
+        record.item_id,
+        record.category,
+        record.model_name,
+        record.specs,
+      ])
+      .flatMap((value) => normalizeSpecsString(value).split(/\s+/))
+  );
+  const keywordTokens = queryTokens.filter((token) => {
+    if (
+      SPEC_STOP_WORDS.has(token) ||
+      /^\d+(?:k|thousand|l|lakh|lakhs)$/.test(token)
+    ) {
+      return false;
+    }
+    return catalogTokens.has(token);
+  });
+  if (!category && keywordTokens.length > 0) {
+    const matchedItemCategories = new Set(
+      records
+        .filter((record) => {
+          const itemTokens = new Set(
+            normalizeSpecsString(
+              `${record.item_id} ${record.category} ${record.model_name} ${record.specs}`
+            ).split(/\s+/)
+          );
+          return keywordTokens.every((token) => itemTokens.has(token));
+        })
+        .map((record) => record.category.trim())
+        .filter(Boolean)
+    );
+    if (matchedItemCategories.size === 1) {
+      category = Array.from(matchedItemCategories)[0];
+    }
+  }
+  const keyword = Array.from(new Set(keywordTokens)).join(" ") || undefined;
+
+  let maxBudget: number | undefined;
+  if (budgetMatch) {
+    const amount = Number(budgetMatch[1].replace(/,/g, ""));
+    const unit = (budgetMatch[2] ?? "").toLowerCase();
+    const multiplier =
+      unit === "k" || unit === "thousand"
+        ? 1_000
+        : unit === "l" || unit === "lakh" || unit === "lakhs"
+          ? 100_000
+          : 1;
+    const parsedBudget = amount * multiplier;
+    if (Number.isFinite(parsedBudget)) maxBudget = parsedBudget;
+  }
+
+  return { category, keyword, maxBudget };
+}
+
 export function findSameSpecificationMatches(
   records: RawInventoryRecord[],
   config: StoreConfig,
   params: {
     queryText?: string;
     seedItems?: PublicInventoryItem[];
+    category?: string | null;
+    keyword?: string | null;
+    maxBudget?: number | null;
   }
 ): PublicInventoryItem[] {
   const allPublic = getAllPublicCatalogItems(records, config);
@@ -393,7 +576,45 @@ export function findSameSpecificationMatches(
     }
   }
 
-  return Array.from(resultById.values());
+  const inferred = inferSearchConstraints(params.queryText ?? "", records);
+  const category =
+    params.category === null
+      ? undefined
+      : params.category?.trim() || inferred.category;
+  const keyword = params.keyword?.trim() || undefined;
+  const maxBudget =
+    params.maxBudget === null
+      ? undefined
+      : params.maxBudget ?? inferred.maxBudget;
+  const keywordTokens = keyword
+    ? normalizeSpecsString(keyword).split(/\s+/).filter(Boolean)
+    : [];
+
+  return Array.from(resultById.values())
+    .filter((item) => {
+      if (
+        category &&
+        normalizeSpecsString(item.category) !== normalizeSpecsString(category)
+      ) {
+        return false;
+      }
+      if (
+        keywordTokens.length > 0 &&
+        !keywordTokens.every((token) =>
+          normalizeSpecsString(
+            `${item.item_id} ${item.category} ${item.model_name} ${item.specs}`
+          ).includes(token)
+        )
+      ) {
+        return false;
+      }
+      return maxBudget === undefined || item.selling_price <= maxBudget;
+    })
+    .sort(
+      (a, b) =>
+        a.selling_price - b.selling_price ||
+        a.model_name.localeCompare(b.model_name)
+    );
 }
 
 export function searchDataset(

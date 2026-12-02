@@ -1,2 +1,2 @@
-quote_id,timestamp,customer_name,customer_phone,items,subtotal_before_gst,discount_percent,gst_rate_percent,gst_amount,grand_total,advance_percent,advance_amount,valid_until,quote_file
-QT-20261202-102656-85C3,2026-12-02 10:26:56,Varshini,9876543210,LAP-01 x1,45360.0,0.0,18.0,8164.8,53524.8,20.0,10704.96,2026-12-05,quotes\QT-20261202-102656-85C3.md
+quote_id,timestamp,customer_name,customer_phone,items,subtotal_before_gst,discount_percent,gst_rate_percent,gst_amount,grand_total,advance_percent,advance_amount,valid_until,status,approved_at,payment_ref,paid_at,quote_file
+QT-20261202-142629-968F,2026-12-02 14:26:29,Varshini,9876543210,LAP-001 x1; CAB-004 x1; EXT-013 x1,62384.0,0.0,18.0,11229.12,73613.12,20.0,14722.62,2026-12-05,Paid,2026-12-02 14:27:05,PAY-F36C892B,2026-12-02 14:27:18,quotes\QT-20261202-142629-968F.html
