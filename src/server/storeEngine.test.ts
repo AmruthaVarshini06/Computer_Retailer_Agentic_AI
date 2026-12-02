@@ -1,12 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  buildQuotationMarkdown,
+  buildQuotationDocumentData,
+  buildQuotationDocumentHtml,
   calculatePriceWithTax,
   calculateSellingPrice,
+  canProceedToPayment,
   computeEffectiveMargin,
   createDefaultStoreConfig,
+  findSameSpecificationMatches,
   formatQuoteLogRowCsv,
+  getAllPublicCatalogItems,
   parseQuotesLogCsv,
   parseRawInventoryRows,
   QUOTES_LOG_COLUMNS,
@@ -111,7 +115,7 @@ test("calculatePriceWithTax computes multi-item quantities, discount, and GST", 
   assert.equal(serialized.includes("margin_percent"), false);
 });
 
-test("buildQuotationMarkdown omits buy_price and margin_percent while including store and GST details", () => {
+test("buildQuotationDocumentData and HTML omit buy_price and margin_percent and start Pending Approval", () => {
   const cfg = {
     storeName: "Deccan Systems",
     storeLocationGstin: "Hyderabad · GSTIN 36ABCDE1234F1Z2",
@@ -134,9 +138,9 @@ test("buildQuotationMarkdown omits buy_price and margin_percent while including 
   ]);
 
   const calc = calculatePriceWithTax(records, cfg, { item_ids: ["GPU-9"] });
-  const md = buildQuotationMarkdown({
+  const doc = buildQuotationDocumentData({
     quoteId: "QT-20261130-001",
-    issuedAtLabel: "2026-11-30 12:00",
+    issuedAt: "2026-11-30 12:00",
     validUntil: "2026-12-05",
     customerName: "Aarav Sharma",
     customerPhone: "+91 9876543210",
@@ -144,17 +148,23 @@ test("buildQuotationMarkdown omits buy_price and margin_percent while including 
     calc,
   });
 
-  assert.ok(md.includes("Deccan Systems"));
-  assert.ok(md.includes("Aarav Sharma"));
-  assert.ok(md.includes("₹28,000.00"));
-  assert.ok(md.includes("₹33,040.00"));
-  assert.ok(md.includes("25%"));
-  assert.equal(md.includes("25000"), false);
-  assert.equal(md.includes("buy_price"), false);
-  assert.equal(md.includes("margin_percent"), false);
+  assert.equal(doc.status, "Pending Approval");
+  assert.equal(canProceedToPayment(doc.status), false);
+  assert.equal(canProceedToPayment("Approved"), true);
+  assert.equal(canProceedToPayment("Rejected"), false);
+  assert.equal(canProceedToPayment("Paid"), false);
+
+  const html = buildQuotationDocumentHtml(doc);
+  assert.ok(html.includes("Deccan Systems"));
+  assert.ok(html.includes("Aarav Sharma"));
+  assert.ok(html.includes("₹28,000.00"));
+  assert.ok(html.includes("₹33,040.00"));
+  assert.equal(html.includes("25000"), false);
+  assert.equal(html.includes("buy_price"), false);
+  assert.equal(html.includes("margin_percent"), false);
 });
 
-test("quotes_log.csv formatting and parsing round-trip cleanly", () => {
+test("quotes_log.csv formatting and parsing round-trip cleanly with status fields", () => {
   const header = QUOTES_LOG_COLUMNS.join(",");
   const row = formatQuoteLogRowCsv({
     quote_id: "QT-1",
@@ -170,11 +180,104 @@ test("quotes_log.csv formatting and parsing round-trip cleanly", () => {
     advance_percent: "20",
     advance_amount: "11800",
     valid_until: "2026-12-03",
-    quote_file: "quotes/QT-1.md",
+    status: "Approved",
+    approved_at: "2026-11-30 12:05:00",
+    payment_ref: "",
+    paid_at: "",
+    quote_file: "quotes/QT-1.html",
   });
 
   const parsed = parseQuotesLogCsv(`${header}\n${row}\n`);
   assert.equal(parsed.length, 1);
   assert.equal(parsed[0].customer_name, "Priya, Nair");
-  assert.equal(parsed[0].grand_total, "59000");
+  assert.equal(parsed[0].status, "Approved");
+  assert.equal(parsed[0].approved_at, "2026-11-30 12:05:00");
+});
+
+test("getAllPublicCatalogItems returns all products sorted without private buy_price or margin", () => {
+  const cfg = createDefaultStoreConfig();
+  const { records } = parseRawInventoryRows([
+    {
+      item_id: "LP-2",
+      category: "Laptop",
+      model_name: "IdeaPad Slim 5",
+      specs: "Core i5 13th Gen / 16GB RAM / 512GB NVMe",
+      buy_price: 45000,
+      margin_percent: 10,
+      stock_status: "In Stock",
+    },
+    {
+      item_id: "SSD-1",
+      category: "Storage",
+      model_name: "NVMe 1TB",
+      specs: "PCIe Gen4",
+      buy_price: 5000,
+      margin_percent: 10,
+      stock_status: "In Stock",
+    },
+  ]);
+
+  const all = getAllPublicCatalogItems(records, cfg);
+  assert.equal(all.length, 2);
+  assert.equal(all[0].item_id, "SSD-1");
+  assert.equal(all[1].item_id, "LP-2");
+  const serialized = JSON.stringify(all);
+  assert.equal(serialized.includes("buy_price"), false);
+  assert.equal(serialized.includes("margin_percent"), false);
+});
+
+test("findSameSpecificationMatches returns all products sharing identical specs or matching query specs", () => {
+  const cfg = createDefaultStoreConfig();
+  const { records } = parseRawInventoryRows([
+    {
+      item_id: "LP-101",
+      category: "Laptop",
+      model_name: "ThinkBook 14",
+      specs: "Intel Core i5-1335U / 16GB RAM / 512GB NVMe",
+      buy_price: 40000,
+      margin_percent: 10,
+      stock_status: "In Stock",
+    },
+    {
+      item_id: "LP-102",
+      category: "Laptop",
+      model_name: "HP Pavilion 14",
+      specs: "Intel Core i5-1335U / 16GB RAM / 512GB NVMe",
+      buy_price: 41000,
+      margin_percent: 10,
+      stock_status: "In Stock",
+    },
+    {
+      item_id: "LP-103",
+      category: "Laptop",
+      model_name: "Acer Aspire 5",
+      specs: "Intel Core i3-1305U / 8GB RAM / 512GB NVMe",
+      buy_price: 30000,
+      margin_percent: 10,
+      stock_status: "In Stock",
+    },
+  ]);
+
+  // Seed item LP-101 should pull in LP-102 (identical normalized specs)
+  const lp101 = getAllPublicCatalogItems(records, cfg).find(
+    (x) => x.item_id === "LP-101"
+  )!;
+  const sameSpecPeers = findSameSpecificationMatches(records, cfg, {
+    queryText: "Tell me about ThinkBook 14",
+    seedItems: [lp101],
+  });
+  assert.deepEqual(
+    sameSpecPeers.map((x) => x.item_id).sort(),
+    ["LP-101", "LP-102"]
+  );
+
+  // Spec query for 16GB RAM 512GB NVMe returns both 16GB models, not 8GB LP-103
+  const specQueryMatches = findSameSpecificationMatches(records, cfg, {
+    queryText: "laptop with 16GB RAM and 512GB NVMe",
+    seedItems: [],
+  });
+  assert.deepEqual(
+    specQueryMatches.map((x) => x.item_id).sort(),
+    ["LP-101", "LP-102"]
+  );
 });

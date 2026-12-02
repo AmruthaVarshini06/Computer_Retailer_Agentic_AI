@@ -1,7 +1,9 @@
 import type {
   AdminInventoryItem,
   PublicInventoryItem,
+  QuotationDocumentData,
   QuoteLogRow,
+  QuoteStatus,
   RawInventoryRecord,
   SearchDatasetResult,
   StoreConfig,
@@ -33,6 +35,10 @@ export const QUOTES_LOG_COLUMNS = [
   "advance_percent",
   "advance_amount",
   "valid_until",
+  "status",
+  "approved_at",
+  "payment_ref",
+  "paid_at",
   "quote_file",
 ] as const;
 
@@ -188,6 +194,209 @@ export function toAdminInventoryItems(
   });
 }
 
+export function getAllPublicCatalogItems(
+  records: RawInventoryRecord[],
+  config: StoreConfig
+): PublicInventoryItem[] {
+  if (!records || records.length === 0) return [];
+  return records
+    .map((r) => toPublicInventoryItem(r, config.defaultMarginPercent))
+    .sort(
+      (a, b) =>
+        a.selling_price - b.selling_price ||
+        a.model_name.localeCompare(b.model_name)
+    );
+}
+
+function normalizeSpecsString(specs: string): string {
+  return specs
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+const SPEC_STOP_WORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "any",
+  "are",
+  "available",
+  "best",
+  "build",
+  "can",
+  "catalog",
+  "compatible",
+  "compare",
+  "cost",
+  "custom",
+  "do",
+  "find",
+  "for",
+  "from",
+  "generate",
+  "get",
+  "give",
+  "have",
+  "hello",
+  "help",
+  "hi",
+  "how",
+  "i",
+  "in",
+  "is",
+  "it",
+  "item",
+  "items",
+  "list",
+  "looking",
+  "me",
+  "model",
+  "models",
+  "much",
+  "my",
+  "name",
+  "need",
+  "of",
+  "official",
+  "on",
+  "option",
+  "options",
+  "or",
+  "phone",
+  "please",
+  "price",
+  "prices",
+  "product",
+  "products",
+  "quote",
+  "quotation",
+  "recommend",
+  "same",
+  "search",
+  "see",
+  "select",
+  "show",
+  "spec",
+  "specs",
+  "specification",
+  "specifications",
+  "stock",
+  "store",
+  "tell",
+  "that",
+  "the",
+  "this",
+  "to",
+  "under",
+  "upgrade",
+  "upgrades",
+  "want",
+  "what",
+  "which",
+  "with",
+  "you",
+  "your",
+]);
+
+export function findSameSpecificationMatches(
+  records: RawInventoryRecord[],
+  config: StoreConfig,
+  params: {
+    queryText?: string;
+    seedItems?: PublicInventoryItem[];
+  }
+): PublicInventoryItem[] {
+  const allPublic = getAllPublicCatalogItems(records, config);
+  if (allPublic.length === 0) return [];
+
+  const resultById = new Map<string, PublicInventoryItem>();
+  const seedItems = params.seedItems ?? [];
+
+  for (const seed of seedItems) {
+    resultById.set(seed.item_id, seed);
+  }
+
+  // 1. Expand to ALL products that share the exact same normalized specifications as any seed item
+  const seedNormalizedSpecs = new Set(
+    seedItems
+      .map((it) => normalizeSpecsString(it.specs))
+      .filter((s) => s.length > 0)
+  );
+  if (seedNormalizedSpecs.size > 0) {
+    for (const item of allPublic) {
+      const norm = normalizeSpecsString(item.specs);
+      if (norm && seedNormalizedSpecs.has(norm)) {
+        resultById.set(item.item_id, item);
+      }
+    }
+  }
+
+  // 2. Also match catalog products against specification tokens present in the customer query
+  const rawQuery = (params.queryText ?? "").trim().toLowerCase();
+  if (rawQuery) {
+    const tokens = rawQuery
+      .split(/[\s/,;|()+]+/)
+      .map((t) => t.replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, ""))
+      .filter((t) => t.length >= 2 && !SPEC_STOP_WORDS.has(t));
+
+    // Keep tokens that actually appear in at least one product's specs, category, or model_name
+    const catalogSpecTokens = tokens.filter((tok) =>
+      allPublic.some((it) =>
+        `${it.category} ${it.model_name} ${it.specs} ${it.item_id}`
+          .toLowerCase()
+          .includes(tok)
+      )
+    );
+
+    if (catalogSpecTokens.length > 0) {
+      // Primary: items matching ALL specification tokens from the query
+      let matchedByTokens = allPublic.filter((it) => {
+        const hay =
+          `${it.category} ${it.model_name} ${it.specs} ${it.item_id}`.toLowerCase();
+        return catalogSpecTokens.every((tok) => hay.includes(tok));
+      });
+
+      // Fallback: if no single item contains every token, include items with highest spec overlap
+      if (matchedByTokens.length === 0 && catalogSpecTokens.length > 1) {
+        const scored = allPublic
+          .map((it) => {
+            const hay =
+              `${it.category} ${it.model_name} ${it.specs} ${it.item_id}`.toLowerCase();
+            const hits = catalogSpecTokens.filter((tok) => hay.includes(tok)).length;
+            return { it, hits };
+          })
+          .filter((entry) => entry.hits > 0);
+        if (scored.length > 0) {
+          const maxHits = Math.max(...scored.map((s) => s.hits));
+          const minHits = Math.max(1, maxHits);
+          matchedByTokens = scored
+            .filter((s) => s.hits >= minHits)
+            .map((s) => s.it);
+        }
+      }
+
+      for (const item of matchedByTokens) {
+        resultById.set(item.item_id, item);
+      }
+
+      // Include any other catalog product sharing the exact same normalized specs
+      const matchedSpecs = new Set(
+        matchedByTokens
+          .map((it) => normalizeSpecsString(it.specs))
+          .filter((s) => s.length > 0)
+      );
+      for (const item of allPublic) {
+        if (matchedSpecs.has(normalizeSpecsString(item.specs))) {
+          resultById.set(item.item_id, item);
+        }
+      }
+    }
+  }
+
+  return Array.from(resultById.values());
+}
+
 export function searchDataset(
   records: RawInventoryRecord[],
   config: StoreConfig,
@@ -241,7 +450,7 @@ export function searchDataset(
     price_basis: "selling_price is BEFORE GST",
     gst_rate_percent: config.gstRatePercent,
     count: items.length,
-    items: items.slice(0, 25),
+    items,
   };
 }
 
@@ -342,18 +551,18 @@ export function calculatePriceWithTax(
   };
 }
 
-export function buildQuotationMarkdown(params: {
+export function buildQuotationDocumentData(params: {
   quoteId: string;
-  issuedAtLabel: string;
+  issuedAt: string;
   validUntil: string;
   customerName: string;
   customerPhone: string;
   config: StoreConfig;
   calc: TaxCalculationResult;
-}): string {
+}): QuotationDocumentData {
   const {
     quoteId,
-    issuedAtLabel,
+    issuedAt,
     validUntil,
     customerName,
     customerPhone,
@@ -366,74 +575,132 @@ export function buildQuotationMarkdown(params: {
   const advancePct = config.onDemandAdvancePercent;
   const advanceAmount = round2(grandTotal * (advancePct / 100));
 
-  let hasOnDemand = false;
-  const itemRows = items.map((it, idx) => {
+  const hasOnDemand = items.some((it) => {
     const statusLower = it.stock_status.toLowerCase();
-    if (
+    return (
       !statusLower.includes("in stock") &&
       (statusLower.includes("out") ||
         statusLower.includes("demand") ||
         statusLower.includes("order") ||
         !statusLower.includes("stock"))
-    ) {
-      hasOnDemand = true;
-    }
-    return `| ${idx + 1} | \`${it.item_id}\` | ${it.model_name} | ${it.specs} | ${it.stock_status} | ${it.quantity} | ${formatInr(it.unit_selling_price_excl_gst)} | ${formatInr(it.line_total_excl_gst)} |`;
+    );
   });
 
-  const advanceNote = hasOnDemand
-    ? `- **On-Demand / Special Order Advance (${advancePct.toFixed(0)}%):** ${formatInr(advanceAmount)} required to confirm procurement.`
-    : `- **Standard On-Demand Advance Policy (${advancePct.toFixed(0)}%):** ${formatInr(advanceAmount)} applicable if any item requires special ordering.`;
+  return {
+    quoteId,
+    issuedAt,
+    validUntil,
+    validityDays: config.quoteValidityDays,
+    storeName: config.storeName.trim() || "Computer Retail Store",
+    storeLocationGstin: config.storeLocationGstin.trim() || "Not Specified",
+    customerName,
+    customerPhone,
+    items,
+    subtotalExclGst: calc.subtotal_excl_gst ?? 0,
+    extraDiscountPercent: calc.extra_discount_percent ?? 0,
+    discountAmount: calc.discount_amount ?? 0,
+    taxableAmountExclGst: calc.taxable_amount_excl_gst ?? 0,
+    gstRatePercent: calc.gst_rate_percent ?? 0,
+    gstAmount: calc.gst_amount ?? 0,
+    grandTotalInclGst: grandTotal,
+    advancePercent: advancePct,
+    advanceAmount,
+    hasOnDemand,
+    status: "Pending Approval",
+    approvedAt: null,
+    paymentMethod: null,
+    paymentRef: null,
+    paidAt: null,
+  };
+}
+
+export function canProceedToPayment(status: QuoteStatus): boolean {
+  return status === "Approved";
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export function buildQuotationDocumentHtml(doc: QuotationDocumentData): string {
+  const itemRows = doc.items
+    .map(
+      (it, idx) => `<tr>
+        <td>${idx + 1}</td>
+        <td><code>${escapeHtml(it.item_id)}</code></td>
+        <td><strong>${escapeHtml(it.model_name)}</strong><br><small>${escapeHtml(it.specs)}</small></td>
+        <td>${escapeHtml(it.stock_status)}</td>
+        <td style="text-align:right">${it.quantity}</td>
+        <td style="text-align:right">${escapeHtml(formatInr(it.unit_selling_price_excl_gst))}</td>
+        <td style="text-align:right">${escapeHtml(formatInr(it.line_total_excl_gst))}</td>
+      </tr>`
+    )
+    .join("\n");
 
   const discountRow =
-    (calc.discount_amount ?? 0) > 0
-      ? `| Extra Discount (${(calc.extra_discount_percent ?? 0).toFixed(1)}%) | -${formatInr(calc.discount_amount ?? 0)} |\n`
+    doc.discountAmount > 0
+      ? `<tr><td>Extra Discount (${doc.extraDiscountPercent.toFixed(1)}%)</td><td style="text-align:right">-${escapeHtml(formatInr(doc.discountAmount))}</td></tr>`
       : "";
 
-  const storeName = config.storeName.trim() || "Computer Retail Store";
-  const storeLoc = config.storeLocationGstin.trim() || "Not Specified";
+  const paymentRow = doc.paymentRef
+    ? `<p><strong>Payment Reference:</strong> ${escapeHtml(doc.paymentRef)} (${escapeHtml(doc.paymentMethod ?? "")}, ${escapeHtml(doc.paidAt ?? "")})</p>`
+    : "";
 
-  return [
-    "# OFFICIAL SALES QUOTATION",
-    "",
-    `**Quote ID:** \`${quoteId}\`  `,
-    `**Date:** ${issuedAtLabel}  `,
-    `**Valid Until:** ${validUntil} (${config.quoteValidityDays} days)`,
-    "",
-    "---",
-    "",
-    "### Store Details",
-    `- **Store Name:** ${storeName}`,
-    `- **Location / GSTIN:** ${storeLoc}`,
-    "",
-    "### Customer Details",
-    `- **Name:** ${customerName}`,
-    `- **Phone:** ${customerPhone}`,
-    "",
-    "---",
-    "",
-    "### Itemized Hardware & Component Breakdown (Prices Excl. GST)",
-    "",
-    "| # | Item ID | Model | Specifications | Availability | Qty | Unit Price (Excl. GST) | Line Total (Excl. GST) |",
-    "|---:|:---|:---|:---|:---|---:|---:|---:|",
-    ...itemRows,
-    "",
-    "### Tax & Billing Summary",
-    "",
-    "| Description | Amount (INR) |",
-    "|:---|---:|",
-    `| Subtotal (Before GST) | ${formatInr(calc.subtotal_excl_gst ?? 0)} |`,
-    ...(discountRow ? [discountRow.trimEnd()] : []),
-    `| Taxable Value (Before GST) | ${formatInr(calc.taxable_amount_excl_gst ?? 0)} |`,
-    `| GST (${(calc.gst_rate_percent ?? 0).toFixed(1)}%) | ${formatInr(calc.gst_amount ?? 0)} |`,
-    `| **Grand Total (Incl. GST)** | **${formatInr(grandTotal)}** |`,
-    "",
-    "### Terms & Conditions",
-    `- All item prices listed in the breakdown table are **before GST**; the Grand Total includes **${(calc.gst_rate_percent ?? 0).toFixed(1)}% GST**.`,
-    `- This quotation is valid for **${config.quoteValidityDays} day(s)** (until **${validUntil}**), subject to stock availability.`,
-    advanceNote,
-    "",
-  ].join("\n");
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Quotation ${escapeHtml(doc.quoteId)}</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; color: #0f172a; max-width: 820px; margin: 32px auto; padding: 0 20px; line-height: 1.5; }
+  .header { display: flex; justify-content: space-between; border-bottom: 2px solid #0f172a; padding-bottom: 16px; margin-bottom: 20px; }
+  table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 13px; }
+  th, td { border-bottom: 1px solid #e2e8f0; padding: 8px; text-align: left; vertical-align: top; }
+  th { background: #f8fafc; font-weight: 600; }
+  .summary { width: 340px; margin-left: auto; }
+  .terms { margin-top: 24px; font-size: 13px; color: #334155; border-top: 1px solid #e2e8f0; padding-top: 12px; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1 style="margin:0;font-size:20px;">OFFICIAL SALES QUOTATION</h1>
+      <p style="margin:4px 0 0 0;"><strong>${escapeHtml(doc.storeName)}</strong><br>${escapeHtml(doc.storeLocationGstin)}</p>
+    </div>
+    <div style="text-align:right;font-size:13px;">
+      <div><strong>Quote ID:</strong> ${escapeHtml(doc.quoteId)}</div>
+      <div><strong>Issued:</strong> ${escapeHtml(doc.issuedAt)}</div>
+      <div><strong>Valid Until:</strong> ${escapeHtml(doc.validUntil)} (${doc.validityDays} days)</div>
+      <div><strong>Order Status:</strong> ${escapeHtml(doc.status)}</div>
+    </div>
+  </div>
+  <div>
+    <p><strong>Customer:</strong> ${escapeHtml(doc.customerName)} · <strong>Phone:</strong> ${escapeHtml(doc.customerPhone)}</p>
+    ${paymentRow}
+  </div>
+  <table>
+    <thead>
+      <tr><th>#</th><th>Item ID</th><th>Model & Specifications</th><th>Availability</th><th style="text-align:right">Qty</th><th style="text-align:right">Unit (Excl. GST)</th><th style="text-align:right">Total (Excl. GST)</th></tr>
+    </thead>
+    <tbody>${itemRows}</tbody>
+  </table>
+  <table class="summary">
+    <tr><td>Subtotal (Before GST)</td><td style="text-align:right">${escapeHtml(formatInr(doc.subtotalExclGst))}</td></tr>
+    ${discountRow}
+    <tr><td>Taxable Value</td><td style="text-align:right">${escapeHtml(formatInr(doc.taxableAmountExclGst))}</td></tr>
+    <tr><td>GST (${doc.gstRatePercent.toFixed(1)}%)</td><td style="text-align:right">${escapeHtml(formatInr(doc.gstAmount))}</td></tr>
+    <tr><th>Grand Total (Incl. GST)</th><th style="text-align:right">${escapeHtml(formatInr(doc.grandTotalInclGst))}</th></tr>
+  </table>
+  <div class="terms">
+    <p>All item prices in the breakdown table are before GST; Grand Total includes ${doc.gstRatePercent.toFixed(1)}% GST.</p>
+    <p>On-Demand Advance Policy (${doc.advancePercent.toFixed(0)}%): ${escapeHtml(formatInr(doc.advanceAmount))} ${doc.hasOnDemand ? "required to confirm special-order procurement." : "applicable if any item requires special ordering."}</p>
+  </div>
+</body>
+</html>`;
 }
 
 export function escapeCsvCell(value: unknown): string {
@@ -446,6 +713,14 @@ export function escapeCsvCell(value: unknown): string {
 
 export function formatQuoteLogRowCsv(row: QuoteLogRow): string {
   return QUOTES_LOG_COLUMNS.map((col) => escapeCsvCell(row[col])).join(",");
+}
+
+export function serializeQuotesLogCsv(rows: QuoteLogRow[]): string {
+  const header = QUOTES_LOG_COLUMNS.join(",");
+  if (rows.length === 0) return `${header}\n`;
+  // Stored chronologically oldest -> newest in CSV; input rows may be newest-first
+  const lines = rows.map((r) => formatQuoteLogRowCsv(r));
+  return `${header}\n${lines.join("\n")}\n`;
 }
 
 export function parseCsvLines(csvContent: string): string[][] {
@@ -527,6 +802,10 @@ export function parseQuotesLogCsv(csvContent: string): QuoteLogRow[] {
       advance_percent: obj.advance_percent ?? "",
       advance_amount: obj.advance_amount ?? "",
       valid_until: obj.valid_until ?? "",
+      status: obj.status || "Pending Approval",
+      approved_at: obj.approved_at ?? "",
+      payment_ref: obj.payment_ref ?? "",
+      paid_at: obj.paid_at ?? "",
       quote_file: obj.quote_file ?? "",
     });
   }
