@@ -18,7 +18,6 @@ export const REQUIRED_INVENTORY_COLUMNS = [
   "specs",
   "buy_price",
   "margin_percent",
-  "stock_status",
 ] as const;
 
 export const QUOTES_LOG_COLUMNS = [
@@ -138,7 +137,7 @@ export function parseRawInventoryRows(
       specs: String(normalized["specs"] ?? "").trim(),
       buy_price: buyPriceNum,
       margin_percent: marginPercent,
-      stock_status: String(normalized["stock_status"] ?? "").trim(),
+      stock_status: String(normalized["stock_status"] ?? "").trim() || "In Stock",
     });
   }
 

@@ -34,15 +34,11 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-<<<<<<< HEAD
 load_dotenv()
 
-PRIMARY_MODEL = "gemini-3.5-flash-lite"
-MAX_HISTORY_MESSAGES = 10
-MAX_RESPONSE_TOKENS = 512
-=======
 MODEL_NAME = "gemini-4-hydrogen"
->>>>>>> ec000a3dcf4cab01b89c817e520fc588047f266e
+FALLBACK_MODEL = "gemini-3.1-flash-lite"
+MAX_HISTORY_MESSAGES = 20
 ADMIN_PIN = os.environ.get("ADMIN_PIN", "1234")
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "7860"))
@@ -54,7 +50,6 @@ REQUIRED_COLUMNS = (
     "specs",
     "buy_price",
     "margin_percent",
-    "stock_status",
 )
 
 QUOTES_DIR = Path("quotes")
@@ -256,7 +251,7 @@ def parse_inventory_bytes(filename: str, raw_bytes: bytes) -> tuple[list[dict[st
                 "specs": str(norm.get("specs") or "").strip(),
                 "buy_price": buy_price,
                 "margin_percent": margin_val,
-                "stock_status": str(norm.get("stock_status") or "").strip(),
+                "stock_status": str(norm.get("stock_status") or "").strip() or "In Stock",
             }
         )
 
@@ -512,6 +507,22 @@ def calculate_price_with_tax(
 
 
 def _append_quote_log(row_data: dict[str, Any]) -> None:
+    if QUOTES_LOG_PATH.exists() and QUOTES_LOG_PATH.stat().st_size > 0:
+        with QUOTES_LOG_PATH.open("r", newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            existing_fields = list(reader.fieldnames or [])
+            existing_rows = list(reader) if existing_fields != QUOTES_LOG_COLUMNS else None
+        if existing_rows is not None:
+            with QUOTES_LOG_PATH.open("w", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=QUOTES_LOG_COLUMNS)
+                writer.writeheader()
+                for prev in existing_rows:
+                    if not (prev.get("status") or "").strip():
+                        prev["status"] = "Pending Approval"
+                    writer.writerow({k: prev.get(k, "") for k in QUOTES_LOG_COLUMNS})
+                writer.writerow({k: row_data.get(k, "") for k in QUOTES_LOG_COLUMNS})
+            return
+
     file_exists = QUOTES_LOG_PATH.exists() and QUOTES_LOG_PATH.stat().st_size > 0
     with QUOTES_LOG_PATH.open("a", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=QUOTES_LOG_COLUMNS)
@@ -525,34 +536,13 @@ def read_quotes_log() -> list[dict[str, str]]:
         return []
     with QUOTES_LOG_PATH.open("r", newline="", encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
+    for r in rows:
+        if not (r.get("status") or "").strip():
+            r["status"] = "Pending Approval"
     rows.reverse()
     return rows
 
 
-<<<<<<< HEAD
-def restore_latest_quote() -> None:
-    quotes = read_quotes_log()
-    if not quotes:
-        return
-
-    latest = quotes[0]
-    quote_id = latest.get("quote_id", "")
-    safe_id = "".join(ch for ch in quote_id if ch.isalnum() or ch in "-_")
-    if not safe_id or safe_id != quote_id:
-        return
-
-    quote_path = QUOTES_DIR / f"{safe_id}.md"
-    if not quote_path.is_file():
-        return
-
-    STORE.set_latest_quote(
-        {
-            "quote_id": quote_id,
-            "filename": quote_path.name,
-            "content": quote_path.read_text(encoding="utf-8"),
-            "grand_total": float(latest["grand_total"]),
-        }
-=======
 def _update_quote_log_fields(quote_id: str, updates: dict[str, str]) -> None:
     if not QUOTES_LOG_PATH.exists() or QUOTES_LOG_PATH.stat().st_size == 0:
         return
@@ -570,6 +560,8 @@ def _update_quote_log_fields(quote_id: str, updates: dict[str, str]) -> None:
         writer = csv.DictWriter(fh, fieldnames=QUOTES_LOG_COLUMNS)
         writer.writeheader()
         for row in rows:
+            if not (row.get("status") or "").strip():
+                row["status"] = "Pending Approval"
             writer.writerow({k: row.get(k, "") for k in QUOTES_LOG_COLUMNS})
 
 
@@ -637,7 +629,6 @@ def build_quote_html(doc: dict[str, Any]) -> str:
         "<div class='terms'>"
         f"<p>All itemized prices are before GST; Grand Total includes {doc['gst_rate_percent']:.1f}% GST. On-Demand Advance ({doc['advance_percent']:.0f}%): {format_inr(float(doc['advance_amount']))}.</p>"
         "</div></body></html>"
->>>>>>> ec000a3dcf4cab01b89c817e520fc588047f266e
     )
 
 
@@ -706,71 +697,8 @@ def generate_quotation(
     }
 
     QUOTES_DIR.mkdir(parents=True, exist_ok=True)
-<<<<<<< HEAD
-    quote_path = QUOTES_DIR / f"{quote_id}.md"
-
-    item_lines: list[str] = []
-    has_on_demand = False
-    for idx, it in enumerate(calc["items"], start=1):
-        st = str(it["stock_status"])
-        if "out" in st.lower() or "demand" in st.lower() or "stock" not in st.lower():
-            has_on_demand = True
-        item_lines.append(
-            f"| {idx} | `{it['item_id']}` | {it['model_name']} | {it['specs']} | "
-            f"{st} | {it['quantity']} | {format_inr(it['unit_selling_price_excl_gst'])} | "
-            f"{format_inr(it['line_total_excl_gst'])} |"
-        )
-
-    advance_note = (
-        f"- **On-Demand / Special Order Advance ({advance_pct:.0f}%):** "
-        f"{format_inr(advance_amount)} required to confirm procurement."
-        if has_on_demand
-        else f"- **Standard On-Demand Advance Policy ({advance_pct:.0f}%):** "
-        f"{format_inr(advance_amount)} applicable if any item requires special ordering."
-    )
-    discount_row = (
-        f"| Extra Discount ({calc['extra_discount_percent']:.1f}%) | "
-        f"-{format_inr(calc['discount_amount'])} |\n"
-        if calc["discount_amount"] > 0
-        else ""
-    )
-
-    markdown = (
-        "# OFFICIAL SALES QUOTATION\n\n"
-        f"**Quote ID:** `{quote_id}`  \n"
-        f"**Date:** {now.strftime('%Y-%m-%d %H:%M')}  \n"
-        f"**Valid Until:** {valid_until} ({validity_days} days)\n\n"
-        "---\n\n"
-        "### Store Details\n"
-        f"- **Store Name:** {store_name}\n"
-        f"- **Location / GSTIN:** {store_loc}\n\n"
-        "### Customer Details\n"
-        f"- **Name:** {clean_name}\n"
-        f"- **Phone:** {clean_phone}\n\n"
-        "---\n\n"
-        "### Itemized Hardware & Component Breakdown (Prices Excl. GST)\n\n"
-        "| # | Item ID | Model | Specifications | Availability | Qty | Unit Price (Excl. GST) | Line Total (Excl. GST) |\n"
-        "|---:|:---|:---|:---|:---|---:|---:|---:|\n"
-        + "\n".join(item_lines)
-        + "\n\n"
-        "### Tax & Billing Summary\n\n"
-        "| Description | Amount (INR) |\n"
-        "|:---|---:|\n"
-        f"| Subtotal (Before GST) | {format_inr(calc['subtotal_excl_gst'])} |\n"
-        f"{discount_row}"
-        f"| Taxable Value (Before GST) | {format_inr(calc['taxable_amount_excl_gst'])} |\n"
-        f"| GST ({calc['gst_rate_percent']:.1f}%) | {format_inr(calc['gst_amount'])} |\n"
-        f"| **Grand Total (Incl. GST)** | **{format_inr(grand_total)}** |\n\n"
-        "### Terms & Conditions\n"
-        f"- All item prices listed in the breakdown table are **before GST**; the Grand Total includes **{calc['gst_rate_percent']:.1f}% GST**.\n"
-        f"- This quotation is valid for **{validity_days} day(s)** (until **{valid_until}**), subject to stock availability.\n"
-        f"{advance_note}\n"
-    )
-    quote_path.write_text(markdown, encoding="utf-8")
-=======
     quote_path = QUOTES_DIR / f"{quote_id}.html"
     quote_path.write_text(build_quote_html(quote_doc), encoding="utf-8")
->>>>>>> ec000a3dcf4cab01b89c817e520fc588047f266e
 
     _append_quote_log(
         {
@@ -797,11 +725,7 @@ def generate_quotation(
 
     STORE.save_quote_doc(quote_doc)
     return (
-<<<<<<< HEAD
-        "Quotation generated successfully.\n"
-=======
-        f"Quotation generated and rendered as an Official Sales Quotation Document.\n"
->>>>>>> ec000a3dcf4cab01b89c817e520fc588047f266e
+        "Quotation generated and rendered as an Official Sales Quotation Document.\n"
         f"Quote ID: {quote_id}\n"
         f"Customer: {clean_name} ({clean_phone})\n"
         f"Grand Total (Incl. GST): {format_inr(grand_total)}\n"
@@ -861,48 +785,46 @@ def run_chat_turn(message: str, history: list[dict[str, str]]) -> dict[str, Any]
         return res
 
     client = genai.Client(api_key=api_key)
-<<<<<<< HEAD
     config = types.GenerateContentConfig(
         system_instruction=build_system_instruction(),
-        tools=[search_dataset, calculate_price_with_tax, generate_quotation],
+        tools=[tracked_search_dataset, calculate_price_with_tax, generate_quotation],
         temperature=0.3,
-        max_output_tokens=MAX_RESPONSE_TOKENS,
     )
 
-    for attempt in range(2):
-        try:
-            response = client.models.generate_content(
-                model=PRIMARY_MODEL,
-                contents=contents,
-                config=config,
+    response = None
+    last_exc: Optional[Exception] = None
+    for model_id in (FALLBACK_MODEL, MODEL_NAME):
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_id,
+                    contents=contents,
+                    config=config,
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                err_str = str(exc)
+                is_transient = (
+                    "503" in err_str
+                    or "UNAVAILABLE" in err_str
+                    or "429" in err_str
+                    or "RESOURCE_EXHAUSTED" in err_str
+                )
+                if not is_transient:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+        if response is not None:
+            break
+
+    if response is None:
+        return {
+            "error": (
+                "AI service is temporarily experiencing high traffic. "
+                f"Please try again in a few seconds. ({last_exc})"
             )
-            reply = (response.text or "").strip() or "I processed your request."
-            return {"reply": reply, "latest_quote": STORE.get_latest_quote()}
-        except Exception as exc:
-            err_str = str(exc)
-            is_transient = (
-                "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str
-            )
-            if is_transient and attempt == 0:
-                time.sleep(0.5)
-                continue
-            if is_transient:
-                return {
-                    "error": (
-                        "AI service is temporarily experiencing high traffic. "
-                        f"Please try again in a few seconds. ({exc})"
-                    )
-                }
-            raise
-=======
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            system_instruction=build_system_instruction(),
-            tools=[tracked_search_dataset, calculate_price_with_tax, generate_quotation],
-        ),
-    )
+        }
+
     reply = (response.text or "").strip() or "I processed your request."
     options = find_same_spec_matches(message, list(matched_items.values()))
 
@@ -928,7 +850,6 @@ def run_chat_turn(message: str, history: list[dict[str, str]]) -> dict[str, Any]
         "matched_options": options,
         "suggested_actions": suggested_actions,
     }
->>>>>>> ec000a3dcf4cab01b89c817e520fc588047f266e
 
 
 HTML_PAGE = """<!doctype html>
@@ -1076,13 +997,9 @@ async function loadPublic() {
   document.getElementById("brandTitle").textContent = d.store_name || "Computer Retail AI Advisor";
   document.getElementById("storeBanner").textContent = d.store_name || "Computer Retail Storefront";
   document.getElementById("storeLoc").textContent = (d.store_location_gstin || "Location / GSTIN pending setup") + " · GST " + d.gst_rate_percent + "% · " + d.item_count + " SKU(s)";
-<<<<<<< HEAD
-  if (d.latest_quote) renderQuote(d.latest_quote);
-=======
   catalogItems = Array.isArray(d.catalog_items) ? d.catalog_items : [];
   renderCatalog();
   renderQuote(d.latest_quote);
->>>>>>> ec000a3dcf4cab01b89c817e520fc588047f266e
 }
 
 function clearSpecFilter() {
@@ -1415,6 +1332,12 @@ async function saveConfig() {
     })
   });
   const d = await res.json();
+  if (!res.ok) {
+    document.getElementById("cfgMsg").style.color = "#dc2626";
+    document.getElementById("cfgMsg").textContent = d.error || "Failed to save settings.";
+    return;
+  }
+  document.getElementById("cfgMsg").style.color = "#15803d";
   document.getElementById("cfgMsg").textContent = "Settings saved.";
   renderInvTable(d.inventory);
   loadPublic();
@@ -1446,9 +1369,34 @@ async function refreshQuotes() {
 
 function renderInvTable(rows) {
   const tbl = document.getElementById("invTable");
-  if (!rows || !rows.length) { tbl.innerHTML = "<tr><td>No inventory uploaded yet.</td></tr>"; return; }
-  tbl.innerHTML = "<tr><th>ID</th><th>Category</th><th>Model</th><th>Specs</th><th>Buy Price</th><th>Margin %</th><th>Selling Price (Excl GST)</th><th>Stock</th></tr>" +
-    rows.map(r => "<tr><td>" + r.item_id + "</td><td>" + r.category + "</td><td>" + r.model_name + "</td><td>" + r.specs + "</td><td>₹" + r.buy_price + "</td><td>" + r.effective_margin_percent + "%</td><td><strong>₹" + r.selling_price + "</strong></td><td>" + r.stock_status + "</td></tr>").join("");
+  tbl.innerHTML = "";
+  if (!rows || !rows.length) {
+    const tr = document.createElement("tr");
+    tr.appendChild(el("td", "", "No inventory uploaded yet."));
+    tbl.appendChild(tr);
+    return;
+  }
+  const hr = document.createElement("tr");
+  ["ID", "Category", "Model", "Specs", "Buy Price", "Margin %", "Selling Price (Excl GST)", "Stock"].forEach(h =>
+    hr.appendChild(el("th", "", h))
+  );
+  tbl.appendChild(hr);
+  rows.forEach(r => {
+    const tr = document.createElement("tr");
+    const sellTd = document.createElement("td");
+    sellTd.appendChild(el("strong", "", "₹" + r.selling_price));
+    tr.append(
+      el("td", "font-family:monospace;", r.item_id),
+      el("td", "", r.category),
+      el("td", "", r.model_name),
+      el("td", "", r.specs),
+      el("td", "", "₹" + r.buy_price),
+      el("td", "", r.effective_margin_percent + "%"),
+      sellTd,
+      el("td", "", r.stock_status)
+    );
+    tbl.appendChild(tr);
+  });
 }
 
 async function decideQuote(quoteId, action) {
@@ -1670,7 +1618,11 @@ class RetailRequestHandler(BaseHTTPRequestHandler):
 
         if parsed.path.startswith("/api/quotes/") and parsed.path.endswith("/pay"):
             quote_id = unquote(parsed.path[len("/api/quotes/") : -len("/pay")])
-            doc = STORE.get_quote_doc(quote_id)
+            safe_id = "".join(ch for ch in quote_id if ch.isalnum() or ch in "-_")
+            if not safe_id or safe_id != quote_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid quote ID."})
+                return
+            doc = STORE.get_quote_doc(safe_id)
             if not doc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Quotation not found."})
                 return
@@ -1692,8 +1644,8 @@ class RetailRequestHandler(BaseHTTPRequestHandler):
             doc["paid_at"] = now_str
             STORE.save_quote_doc(doc)
             QUOTES_DIR.mkdir(parents=True, exist_ok=True)
-            (QUOTES_DIR / f"{quote_id}.html").write_text(build_quote_html(doc), encoding="utf-8")
-            _update_quote_log_fields(quote_id, {"status": "Paid", "payment_ref": pay_ref, "paid_at": now_str})
+            (QUOTES_DIR / f"{safe_id}.html").write_text(build_quote_html(doc), encoding="utf-8")
+            _update_quote_log_fields(safe_id, {"status": "Paid", "payment_ref": pay_ref, "paid_at": now_str})
             self._send_json(HTTPStatus.OK, {"quote": doc})
             return
 
@@ -1706,7 +1658,11 @@ class RetailRequestHandler(BaseHTTPRequestHandler):
             is_approve = parsed.path.endswith("/approve")
             suffix = "/approve" if is_approve else "/reject"
             quote_id = unquote(parsed.path[len("/api/admin/quotes/") : -len(suffix)])
-            doc = STORE.get_quote_doc(quote_id)
+            safe_id = "".join(ch for ch in quote_id if ch.isalnum() or ch in "-_")
+            if not safe_id or safe_id != quote_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid quote ID."})
+                return
+            doc = STORE.get_quote_doc(safe_id)
             if not doc:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Quotation not found."})
                 return
@@ -1717,16 +1673,16 @@ class RetailRequestHandler(BaseHTTPRequestHandler):
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 doc["status"] = "Approved"
                 doc["approved_at"] = now_str
-                _update_quote_log_fields(quote_id, {"status": "Approved", "approved_at": now_str})
+                _update_quote_log_fields(safe_id, {"status": "Approved", "approved_at": now_str})
             else:
                 if doc.get("status") == "Paid":
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Cannot decline a paid order."})
                     return
                 doc["status"] = "Rejected"
-                _update_quote_log_fields(quote_id, {"status": "Rejected"})
+                _update_quote_log_fields(safe_id, {"status": "Rejected"})
             STORE.save_quote_doc(doc)
             QUOTES_DIR.mkdir(parents=True, exist_ok=True)
-            (QUOTES_DIR / f"{quote_id}.html").write_text(build_quote_html(doc), encoding="utf-8")
+            (QUOTES_DIR / f"{safe_id}.html").write_text(build_quote_html(doc), encoding="utf-8")
             self._send_json(HTTPStatus.OK, {"quote": doc, "quotes": read_quotes_log()})
             return
 
@@ -1734,7 +1690,6 @@ class RetailRequestHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    restore_latest_quote()
     server = ThreadingHTTPServer((HOST, PORT), RetailRequestHandler)
     print(f"Retail Quote AI (Gradio-Free Python Web UI) running at http://{HOST}:{PORT}")
     server.serve_forever()

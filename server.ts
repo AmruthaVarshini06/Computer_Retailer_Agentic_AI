@@ -87,13 +87,24 @@ function nowFormatted(): {
 }
 
 function appendQuoteLog(row: QuoteLogRow): void {
-  const needsHeader =
-    !fs.existsSync(QUOTES_LOG_PATH) || fs.statSync(QUOTES_LOG_PATH).size === 0;
-  const line = formatQuoteLogRowCsv(row);
-  const content = needsHeader
-    ? `${QUOTES_LOG_COLUMNS.join(",")}\n${line}\n`
-    : `${line}\n`;
-  fs.appendFileSync(QUOTES_LOG_PATH, content, "utf-8");
+  if (fs.existsSync(QUOTES_LOG_PATH) && fs.statSync(QUOTES_LOG_PATH).size > 0) {
+    const existingCsv = fs.readFileSync(QUOTES_LOG_PATH, "utf-8");
+    const firstLine = (existingCsv.split(/\r?\n/, 1)[0] ?? "").trim();
+    const expectedHeader = QUOTES_LOG_COLUMNS.join(",");
+    if (firstLine !== expectedHeader) {
+      const existingChronological = [...parseQuotesLogCsv(existingCsv)].reverse();
+      fs.writeFileSync(
+        QUOTES_LOG_PATH,
+        serializeQuotesLogCsv([...existingChronological, row]),
+        "utf-8"
+      );
+      return;
+    }
+    fs.appendFileSync(QUOTES_LOG_PATH, `${formatQuoteLogRowCsv(row)}\n`, "utf-8");
+    return;
+  }
+  const content = `${QUOTES_LOG_COLUMNS.join(",")}\n${formatQuoteLogRowCsv(row)}\n`;
+  fs.writeFileSync(QUOTES_LOG_PATH, content, "utf-8");
 }
 
 function readQuotesLog(): QuoteLogRow[] {
@@ -472,13 +483,25 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const contents: Content[] = history
-      .filter((m) => m && typeof m.content === "string" && m.content.trim())
-      .map((m) => ({
-        role: m.role === "assistant" ? "model" : "user",
-        parts: [{ text: m.content }],
-      }));
-    contents.push({ role: "user", parts: [{ text: message }] });
+    const rawHistory = history.filter(
+      (m) => m && typeof m.content === "string" && m.content.trim()
+    );
+    const contents: Content[] = [];
+    for (const m of rawHistory) {
+      const role = m.role === "assistant" ? "model" : "user";
+      const last = contents[contents.length - 1];
+      if (last && last.role === role && Array.isArray(last.parts)) {
+        last.parts.push({ text: m.content });
+      } else {
+        contents.push({ role, parts: [{ text: m.content }] });
+      }
+    }
+    const lastContent = contents[contents.length - 1];
+    if (lastContent && lastContent.role === "user" && Array.isArray(lastContent.parts)) {
+      lastContent.parts.push({ text: message });
+    } else {
+      contents.push({ role: "user", parts: [{ text: message }] });
+    }
 
     const matchedMap = new Map<string, PublicInventoryItem>();
 

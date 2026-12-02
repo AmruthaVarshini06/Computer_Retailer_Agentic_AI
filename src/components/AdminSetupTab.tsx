@@ -575,8 +575,9 @@ export function AdminSetupTab({
             <p className="text-xs text-slate-500 mt-0.5">
               Required columns:{" "}
               <span className="font-mono">
-                item_id, category, model_name, specs, buy_price, margin_percent, stock_status
-              </span>
+                item_id, category, model_name, specs, buy_price, margin_percent
+              </span>{" "}
+              <span className="text-slate-400">(optional: stock_status)</span>
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">

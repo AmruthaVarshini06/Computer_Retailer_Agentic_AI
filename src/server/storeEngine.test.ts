@@ -281,3 +281,19 @@ test("findSameSpecificationMatches returns all products sharing identical specs 
     ["LP-101", "LP-102"]
   );
 });
+
+test("parseRawInventoryRows defaults missing or blank stock_status to In Stock", () => {
+  const parsed = parseRawInventoryRows([
+    {
+      item_id: "LAP-001",
+      category: "Laptop",
+      model_name: "Lenovo IdeaPad Slim 3",
+      specs: "Intel Core i5 12th Gen / 16GB RAM / 512GB SSD",
+      buy_price: 42000,
+      margin_percent: 8,
+    },
+  ]);
+  assert.equal(parsed.error, undefined);
+  assert.equal(parsed.records.length, 1);
+  assert.equal(parsed.records[0].stock_status, "In Stock");
+});

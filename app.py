@@ -14,8 +14,10 @@ Privacy Guarantee:
 from __future__ import annotations
 
 import csv
+import inspect
 import os
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -32,7 +34,8 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 # Configuration & Constants
 # ---------------------------------------------------------------------------
-MODEL_NAME = "gemini-3.8-flash"
+MODEL_NAME = "gemini-4-hydrogen"
+FALLBACK_MODEL = "gemini-3.1-flash-lite"
 ADMIN_PIN = os.environ.get("ADMIN_PIN", "1234")
 
 REQUIRED_COLUMNS = {
@@ -42,7 +45,6 @@ REQUIRED_COLUMNS = {
     "specs",
     "buy_price",
     "margin_percent",
-    "stock_status",
 }
 
 QUOTES_DIR = Path("quotes")
@@ -606,15 +608,38 @@ def chat_with_advisor(
 
     try:
         client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=build_system_instruction(),
-                tools=[search_dataset, calculate_price_with_tax, generate_quotation],
-                temperature=0.3,
-            ),
+        config = types.GenerateContentConfig(
+            system_instruction=build_system_instruction(),
+            tools=[search_dataset, calculate_price_with_tax, generate_quotation],
+            temperature=0.3,
         )
+        response = None
+        last_exc: Optional[Exception] = None
+        for model_id in (FALLBACK_MODEL, MODEL_NAME):
+            for attempt in range(2):
+                try:
+                    response = client.models.generate_content(
+                        model=model_id,
+                        contents=contents,
+                        config=config,
+                    )
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    err_str = str(exc)
+                    is_transient = (
+                        "503" in err_str
+                        or "UNAVAILABLE" in err_str
+                        or "429" in err_str
+                        or "RESOURCE_EXHAUSTED" in err_str
+                    )
+                    if not is_transient:
+                        raise
+                    time.sleep(0.5 * (attempt + 1))
+            if response is not None:
+                break
+        if response is None:
+            raise last_exc or RuntimeError("AI request failed.")
         reply = (response.text or "").strip() or (
             "I processed your request, please let me know how else I can assist."
         )
@@ -739,8 +764,12 @@ def handle_dataset_upload(file_obj: Any):
             render_customer_header(),
         )
 
+    if "stock_status" not in df.columns:
+        df["stock_status"] = "In Stock"
+
     for text_col in ("category", "model_name", "specs", "stock_status"):
         df[text_col] = df[text_col].fillna("").astype(str).str.strip()
+    df.loc[df["stock_status"] == "", "stock_status"] = "In Stock"
 
     STORE.set_inventory(df)
     return (
@@ -802,12 +831,16 @@ def create_app() -> gr.Blocks:
 
                 with gr.Row():
                     with gr.Column(scale=3):
-                        chatbot = gr.Chatbot(
-                            label="Sales & Hardware Advisor",
-                            type="messages",
-                            allow_tags=False,
-                            height=460,
-                        )
+                        chatbot_kwargs: dict[str, Any] = {
+                            "label": "Sales & Hardware Advisor",
+                            "height": 460,
+                        }
+                        chatbot_params = inspect.signature(gr.Chatbot.__init__).parameters
+                        if "type" in chatbot_params:
+                            chatbot_kwargs["type"] = "messages"
+                        if "allow_tags" in chatbot_params:
+                            chatbot_kwargs["allow_tags"] = False
+                        chatbot = gr.Chatbot(**chatbot_kwargs)
                         with gr.Row():
                             quick_laptop_btn = gr.Button(
                                 "Best coding laptop under ₹50,000", size="sm"
