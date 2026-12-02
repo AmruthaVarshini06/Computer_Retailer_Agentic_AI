@@ -72,12 +72,37 @@ export interface SearchDatasetResult {
   items: PublicInventoryItem[];
 }
 
-export interface LatestQuoteSummary {
+export type QuoteStatus =
+  | "Pending Approval"
+  | "Approved"
+  | "Paid"
+  | "Rejected";
+
+export interface QuotationDocumentData {
   quoteId: string;
-  filename: string;
-  content: string;
-  createdAt: string;
-  grandTotal: number;
+  issuedAt: string;
+  validUntil: string;
+  validityDays: number;
+  storeName: string;
+  storeLocationGstin: string;
+  customerName: string;
+  customerPhone: string;
+  items: TaxLineItem[];
+  subtotalExclGst: number;
+  extraDiscountPercent: number;
+  discountAmount: number;
+  taxableAmountExclGst: number;
+  gstRatePercent: number;
+  gstAmount: number;
+  grandTotalInclGst: number;
+  advancePercent: number;
+  advanceAmount: number;
+  hasOnDemand: boolean;
+  status: QuoteStatus;
+  approvedAt: string | null;
+  paymentMethod: string | null;
+  paymentRef: string | null;
+  paidAt: string | null;
 }
 
 export interface PublicStoreStatus {
@@ -88,7 +113,8 @@ export interface PublicStoreStatus {
   onDemandAdvancePercent: number;
   hasDataset: boolean;
   itemCount: number;
-  latestQuote: LatestQuoteSummary | null;
+  catalogItems: PublicInventoryItem[];
+  latestQuote: QuotationDocumentData | null;
 }
 
 export interface QuoteLogRow {
@@ -105,10 +131,16 @@ export interface QuoteLogRow {
   advance_percent: string;
   advance_amount: string;
   valid_until: string;
+  status: string;
+  approved_at: string;
+  payment_ref: string;
+  paid_at: string;
   quote_file: string;
 }
 
 export interface ChatTurnMessage {
   role: "user" | "assistant";
   content: string;
+  options?: PublicInventoryItem[];
+  followUpActions?: string[];
 }
