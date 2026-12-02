@@ -2,11 +2,11 @@
 
 Uses ONLY Python's built-in standard library HTTP server + `google-genai`
 (and optional `openpyxl` if uploading `.xlsx` spreadsheets; `.csv` works out of the box).
-No `gradio` or `pandas` installation required.
 
 Run:
-    pip install google-genai
-    export GEMINI_API_KEY="your-gemini-api-key"
+    python -m pip install google-genai python-dotenv openpyxl
+    # Put GEMINI_API_KEY="your-key" in a .env file or set in PowerShell:
+    $env:GEMINI_API_KEY="your-gemini-api-key"
     python app_web.py
 Then open http://127.0.0.1:7860 in your browser.
 """
@@ -20,6 +20,7 @@ import json
 import os
 import secrets
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 from http import HTTPStatus
@@ -28,10 +29,15 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import unquote, urlparse
 
+from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-MODEL_NAME = "gemini-2.5-flash"
+load_dotenv()
+
+PRIMARY_MODEL = "gemini-3.5-flash-lite"
+MAX_HISTORY_MESSAGES = 10
+MAX_RESPONSE_TOKENS = 512
 ADMIN_PIN = os.environ.get("ADMIN_PIN", "1234")
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "7860"))
@@ -422,6 +428,31 @@ def read_quotes_log() -> list[dict[str, str]]:
     return rows
 
 
+def restore_latest_quote() -> None:
+    quotes = read_quotes_log()
+    if not quotes:
+        return
+
+    latest = quotes[0]
+    quote_id = latest.get("quote_id", "")
+    safe_id = "".join(ch for ch in quote_id if ch.isalnum() or ch in "-_")
+    if not safe_id or safe_id != quote_id:
+        return
+
+    quote_path = QUOTES_DIR / f"{safe_id}.md"
+    if not quote_path.is_file():
+        return
+
+    STORE.set_latest_quote(
+        {
+            "quote_id": quote_id,
+            "filename": quote_path.name,
+            "content": quote_path.read_text(encoding="utf-8"),
+            "grand_total": float(latest["grand_total"]),
+        }
+    )
+
+
 def generate_quotation(
     customer_name: str,
     customer_phone: str,
@@ -476,38 +507,39 @@ def generate_quotation(
         f"{format_inr(advance_amount)} applicable if any item requires special ordering."
     )
     discount_row = (
-        f"| Extra Discount ({calc['extra_discount_percent']:.1f}%) | -{format_inr(calc['discount_amount'])} |\n"
+        f"| Extra Discount ({calc['extra_discount_percent']:.1f}%) | "
+        f"-{format_inr(calc['discount_amount'])} |\n"
         if calc["discount_amount"] > 0
         else ""
     )
 
     markdown = (
-        f"# OFFICIAL SALES QUOTATION\n\n"
+        "# OFFICIAL SALES QUOTATION\n\n"
         f"**Quote ID:** `{quote_id}`  \n"
         f"**Date:** {now.strftime('%Y-%m-%d %H:%M')}  \n"
         f"**Valid Until:** {valid_until} ({validity_days} days)\n\n"
-        f"---\n\n"
-        f"### Store Details\n"
+        "---\n\n"
+        "### Store Details\n"
         f"- **Store Name:** {store_name}\n"
         f"- **Location / GSTIN:** {store_loc}\n\n"
-        f"### Customer Details\n"
+        "### Customer Details\n"
         f"- **Name:** {clean_name}\n"
         f"- **Phone:** {clean_phone}\n\n"
-        f"---\n\n"
-        f"### Itemized Hardware & Component Breakdown (Prices Excl. GST)\n\n"
-        f"| # | Item ID | Model | Specifications | Availability | Qty | Unit Price (Excl. GST) | Line Total (Excl. GST) |\n"
-        f"|---:|:---|:---|:---|:---|---:|---:|---:|\n"
+        "---\n\n"
+        "### Itemized Hardware & Component Breakdown (Prices Excl. GST)\n\n"
+        "| # | Item ID | Model | Specifications | Availability | Qty | Unit Price (Excl. GST) | Line Total (Excl. GST) |\n"
+        "|---:|:---|:---|:---|:---|---:|---:|---:|\n"
         + "\n".join(item_lines)
         + "\n\n"
-        f"### Tax & Billing Summary\n\n"
-        f"| Description | Amount (INR) |\n"
-        f"|:---|---:|\n"
+        "### Tax & Billing Summary\n\n"
+        "| Description | Amount (INR) |\n"
+        "|:---|---:|\n"
         f"| Subtotal (Before GST) | {format_inr(calc['subtotal_excl_gst'])} |\n"
         f"{discount_row}"
         f"| Taxable Value (Before GST) | {format_inr(calc['taxable_amount_excl_gst'])} |\n"
         f"| GST ({calc['gst_rate_percent']:.1f}%) | {format_inr(calc['gst_amount'])} |\n"
         f"| **Grand Total (Incl. GST)** | **{format_inr(grand_total)}** |\n\n"
-        f"### Terms & Conditions\n"
+        "### Terms & Conditions\n"
         f"- All item prices listed in the breakdown table are **before GST**; the Grand Total includes **{calc['gst_rate_percent']:.1f}% GST**.\n"
         f"- This quotation is valid for **{validity_days} day(s)** (until **{valid_until}**), subject to stock availability.\n"
         f"{advance_note}\n"
@@ -542,7 +574,7 @@ def generate_quotation(
         }
     )
     return (
-        f"Quotation generated successfully.\n"
+        "Quotation generated successfully.\n"
         f"Quote ID: {quote_id}\n"
         f"Customer: {clean_name} ({clean_phone})\n"
         f"Grand Total (Incl. GST): {format_inr(grand_total)}\n"
@@ -574,10 +606,10 @@ def build_system_instruction() -> str:
 def run_chat_turn(message: str, history: list[dict[str, str]]) -> dict[str, Any]:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return {"error": "GEMINI_API_KEY is not set in environment variables."}
+        return {"error": "GEMINI_API_KEY is not set in environment variables or .env file."}
 
     contents: list[types.Content] = []
-    for m in history:
+    for m in history[-MAX_HISTORY_MESSAGES:]:
         text = str(m.get("content", "")).strip()
         if not text:
             continue
@@ -586,17 +618,38 @@ def run_chat_turn(message: str, history: list[dict[str, str]]) -> dict[str, Any]
     contents.append(types.Content(role="user", parts=[types.Part.from_text(text=message)]))
 
     client = genai.Client(api_key=api_key)
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            system_instruction=build_system_instruction(),
-            tools=[search_dataset, calculate_price_with_tax, generate_quotation],
-            temperature=0.3,
-        ),
+    config = types.GenerateContentConfig(
+        system_instruction=build_system_instruction(),
+        tools=[search_dataset, calculate_price_with_tax, generate_quotation],
+        temperature=0.3,
+        max_output_tokens=MAX_RESPONSE_TOKENS,
     )
-    reply = (response.text or "").strip() or "I processed your request."
-    return {"reply": reply, "latest_quote": STORE.get_latest_quote()}
+
+    for attempt in range(2):
+        try:
+            response = client.models.generate_content(
+                model=PRIMARY_MODEL,
+                contents=contents,
+                config=config,
+            )
+            reply = (response.text or "").strip() or "I processed your request."
+            return {"reply": reply, "latest_quote": STORE.get_latest_quote()}
+        except Exception as exc:
+            err_str = str(exc)
+            is_transient = (
+                "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str
+            )
+            if is_transient and attempt == 0:
+                time.sleep(0.5)
+                continue
+            if is_transient:
+                return {
+                    "error": (
+                        "AI service is temporarily experiencing high traffic. "
+                        f"Please try again in a few seconds. ({exc})"
+                    )
+                }
+            raise
 
 
 HTML_PAGE = """<!doctype html>
@@ -725,7 +778,7 @@ async function loadPublic() {
   document.getElementById("brandTitle").textContent = d.store_name || "Computer Retail AI Advisor";
   document.getElementById("storeBanner").textContent = d.store_name || "Computer Retail Storefront";
   document.getElementById("storeLoc").textContent = (d.store_location_gstin || "Location / GSTIN pending setup") + " · GST " + d.gst_rate_percent + "% · " + d.item_count + " SKU(s)";
-  renderQuote(d.latest_quote);
+  if (d.latest_quote) renderQuote(d.latest_quote);
 }
 
 function renderQuote(q) {
@@ -1023,6 +1076,7 @@ class RetailRequestHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    restore_latest_quote()
     server = ThreadingHTTPServer((HOST, PORT), RetailRequestHandler)
     print(f"Retail Quote AI (Gradio-Free Python Web UI) running at http://{HOST}:{PORT}")
     server.serve_forever()
