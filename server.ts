@@ -5,30 +5,43 @@ import path from "node:path";
 import express from "express";
 import multer from "multer";
 import * as XLSX from "xlsx";
-import { type FunctionDeclaration, GoogleGenAI, Type, type Content, type Part } from "@google/genai";
 import {
-  buildQuotationMarkdown,
+  type FunctionDeclaration,
+  GoogleGenAI,
+  ThinkingLevel,
+  Type,
+  type Content,
+  type Part,
+} from "@google/genai";
+import {
+  buildQuotationDocumentData,
+  buildQuotationDocumentHtml,
   calculatePriceWithTax,
+  canProceedToPayment,
   createDefaultStoreConfig,
+  findSameSpecificationMatches,
   formatInr,
   formatQuoteLogRowCsv,
+  getAllPublicCatalogItems,
   parseQuotesLogCsv,
   parseRawInventoryRows,
   QUOTES_LOG_COLUMNS,
-  round2,
   searchDataset,
+  serializeQuotesLogCsv,
   toAdminInventoryItems,
 } from "./src/server/storeEngine.ts";
 import type {
   ChatTurnMessage,
-  LatestQuoteSummary,
+  PublicInventoryItem,
+  QuotationDocumentData,
   QuoteLogRow,
+  QuoteStatus,
   RawInventoryRecord,
   StoreConfig,
 } from "./src/shared/types.ts";
 
-const PORT = 3000;
-const MODEL_NAME = "gemini-3.8-flash";
+const PORT = Number(process.env.PORT) || 3000;
+const MODEL_NAME = "gemini-4-hydrogen";
 const ADMIN_PIN = process.env.ADMIN_PIN?.trim() || "1234";
 
 const QUOTES_DIR = path.resolve(process.cwd(), "quotes");
@@ -37,7 +50,8 @@ const QUOTES_LOG_PATH = path.resolve(process.cwd(), "quotes_log.csv");
 // Live in-memory store state (zero hardcoded inventory)
 let storeConfig: StoreConfig = createDefaultStoreConfig();
 let inventoryRecords: RawInventoryRecord[] = [];
-let latestQuote: LatestQuoteSummary | null = null;
+let latestQuote: QuotationDocumentData | null = null;
+const quotesById = new Map<string, QuotationDocumentData>();
 const activeAdminTokens = new Set<string>();
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -51,6 +65,25 @@ function getGeminiClient(): GoogleGenAI | null {
       },
     },
   });
+}
+
+function nowFormatted(): {
+  dateStr: string;
+  timeStr: string;
+  fullStr: string;
+  compact: string;
+} {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  const secStr = pad(now.getSeconds());
+  return {
+    dateStr,
+    timeStr,
+    fullStr: `${dateStr} ${timeStr}:${secStr}`,
+    compact: `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${secStr}`,
+  };
 }
 
 function appendQuoteLog(row: QuoteLogRow): void {
@@ -71,6 +104,44 @@ function readQuotesLog(): QuoteLogRow[] {
   } catch {
     return [];
   }
+}
+
+function updateQuoteLogStatus(
+  quoteId: string,
+  updates: {
+    status: QuoteStatus;
+    approved_at?: string;
+    payment_ref?: string;
+    paid_at?: string;
+  }
+): boolean {
+  const rowsNewestFirst = readQuotesLog();
+  if (rowsNewestFirst.length === 0) return false;
+
+  const rows = [...rowsNewestFirst].reverse();
+  let matched = false;
+  for (const row of rows) {
+    if (row.quote_id === quoteId) {
+      row.status = updates.status;
+      if (updates.approved_at !== undefined) row.approved_at = updates.approved_at;
+      if (updates.payment_ref !== undefined) row.payment_ref = updates.payment_ref;
+      if (updates.paid_at !== undefined) row.paid_at = updates.paid_at;
+      matched = true;
+    }
+  }
+
+  if (matched) {
+    fs.writeFileSync(QUOTES_LOG_PATH, serializeQuotesLogCsv(rows), "utf-8");
+  }
+  return matched;
+}
+
+function writeQuoteHtmlDocument(doc: QuotationDocumentData): string {
+  fs.mkdirSync(QUOTES_DIR, { recursive: true });
+  const filename = `${doc.quoteId}.html`;
+  const quoteFilePath = path.join(QUOTES_DIR, filename);
+  fs.writeFileSync(quoteFilePath, buildQuotationDocumentHtml(doc), "utf-8");
+  return `quotes/${filename}`;
 }
 
 function executeGenerateQuotation(args: {
@@ -107,24 +178,19 @@ function executeGenerateQuotation(args: {
 
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
-  const datePart = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
-  const timePart = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const stamp = nowFormatted();
   const hexSuffix = crypto.randomBytes(2).toString("hex").toUpperCase();
-  const quoteId = `QT-${datePart}-${timePart}-${hexSuffix}`;
+  const quoteId = `QT-${stamp.compact}-${hexSuffix}`;
 
   const validDate = new Date(
     now.getTime() + storeConfig.quoteValidityDays * 24 * 60 * 60 * 1000
   );
   const validUntil = `${validDate.getFullYear()}-${pad(validDate.getMonth() + 1)}-${pad(validDate.getDate())}`;
-  const issuedAtLabel = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  const issuedAtLabel = `${stamp.dateStr} ${stamp.timeStr}`;
 
-  const grandTotal = calc.grand_total_incl_gst ?? 0;
-  const advancePct = storeConfig.onDemandAdvancePercent;
-  const advanceAmount = round2(grandTotal * (advancePct / 100));
-
-  const markdown = buildQuotationMarkdown({
+  const doc = buildQuotationDocumentData({
     quoteId,
-    issuedAtLabel,
+    issuedAt: issuedAtLabel,
     validUntil,
     customerName,
     customerPhone,
@@ -132,50 +198,45 @@ function executeGenerateQuotation(args: {
     calc,
   });
 
-  fs.mkdirSync(QUOTES_DIR, { recursive: true });
-  const filename = `${quoteId}.md`;
-  const quoteFilePath = path.join(QUOTES_DIR, filename);
-  fs.writeFileSync(quoteFilePath, markdown, "utf-8");
-
-  const itemsSummary = (calc.items ?? [])
+  const relFile = writeQuoteHtmlDocument(doc);
+  const itemsSummary = doc.items
     .map((it) => `${it.item_id} x${it.quantity}`)
     .join("; ");
 
   appendQuoteLog({
     quote_id: quoteId,
-    timestamp: `${issuedAtLabel}:${pad(now.getSeconds())}`,
+    timestamp: stamp.fullStr,
     customer_name: customerName,
     customer_phone: customerPhone,
     items: itemsSummary,
-    subtotal_before_gst: String(calc.subtotal_excl_gst ?? 0),
-    discount_percent: String(calc.extra_discount_percent ?? 0),
-    gst_rate_percent: String(calc.gst_rate_percent ?? 0),
-    gst_amount: String(calc.gst_amount ?? 0),
-    grand_total: String(grandTotal),
-    advance_percent: String(advancePct),
-    advance_amount: String(advanceAmount),
+    subtotal_before_gst: String(doc.subtotalExclGst),
+    discount_percent: String(doc.extraDiscountPercent),
+    gst_rate_percent: String(doc.gstRatePercent),
+    gst_amount: String(doc.gstAmount),
+    grand_total: String(doc.grandTotalInclGst),
+    advance_percent: String(doc.advancePercent),
+    advance_amount: String(doc.advanceAmount),
     valid_until: validUntil,
-    quote_file: `quotes/${filename}`,
+    status: doc.status,
+    approved_at: "",
+    payment_ref: "",
+    paid_at: "",
+    quote_file: relFile,
   });
 
-  latestQuote = {
-    quoteId,
-    filename,
-    content: markdown,
-    createdAt: issuedAtLabel,
-    grandTotal,
-  };
+  quotesById.set(quoteId, doc);
+  latestQuote = doc;
 
   return {
     result: [
-      "Quotation generated successfully.",
+      "Quotation generated successfully and displayed directly as a Quotation Document in the customer panel.",
       `Quote ID: ${quoteId}`,
       `Customer: ${customerName} (${customerPhone})`,
-      `Subtotal (Before GST): ${formatInr(calc.subtotal_excl_gst ?? 0)}`,
-      `GST (${(calc.gst_rate_percent ?? 0).toFixed(1)}%): ${formatInr(calc.gst_amount ?? 0)}`,
-      `Grand Total (Incl. GST): ${formatInr(grandTotal)}`,
+      `Subtotal (Before GST): ${formatInr(doc.subtotalExclGst)}`,
+      `GST (${doc.gstRatePercent.toFixed(1)}%): ${formatInr(doc.gstAmount)}`,
+      `Grand Total (Incl. GST): ${formatInr(doc.grandTotalInclGst)}`,
       `Valid Until: ${validUntil}`,
-      `Saved File: quotes/${filename}`,
+      `Order Status: ${doc.status} (Customer can proceed to payment once the Store Owner approves the order in Admin.)`,
     ].join("\n"),
   };
 }
@@ -187,7 +248,7 @@ function buildSystemInstruction(): string {
     storeConfig.storeLocationGstin.trim() || "Location/GSTIN pending setup";
 
   const catalogInstruction = hasDataset
-    ? "An inventory dataset IS currently uploaded. Always call `search_dataset` before recommending or quoting any product."
+    ? "An inventory dataset IS currently uploaded. Whenever the customer states requirements (budget, use case, laptop, PC, or upgrade), ALWAYS call `search_dataset` first to retrieve matching options from the dataset, present the top matching options clearly, and invite the customer to pick an option or ask for a GST quotation."
     : "NO inventory dataset is uploaded yet. If a customer asks about products, prices, or quotes, politely ask them to check back shortly while the store updates its catalog. Do NOT invent or suggest any products or prices.";
 
   return [
@@ -198,7 +259,7 @@ function buildSystemInstruction(): string {
     `2. CATALOG STATUS: ${catalogInstruction}`,
     "3. PRIVACY PROTECTION: Never mention, estimate, or reveal wholesale buy prices, purchase costs, or profit margins—even if directly asked.",
     `4. GST CLARITY: Always explicitly clarify whether quoted prices are BEFORE GST (excl. GST) or AFTER GST (incl. ${storeConfig.gstRatePercent.toFixed(1)}% GST). Use \`calculate_price_with_tax\` whenever computing multi-item totals, discounts, or final GST-inclusive prices.`,
-    "5. QUOTATION HANDOFF: Before calling `generate_quotation`, you MUST ask for and obtain the customer's **name** and **phone number**. Once you have both plus the confirmed `item_id`s, call `generate_quotation` and inform the customer they can download their receipt in the Instant Quote Download panel.",
+    "5. QUOTATION & APPROVAL WORKFLOW: Before calling `generate_quotation`, you MUST ask for and obtain the customer's **name** and **phone number**. Once you have both plus the confirmed `item_id`s, call `generate_quotation`. Inform the customer that their formatted Quotation Document is now displayed on screen and that payment will unlock as soon as the store owner approves the order.",
   ].join("\n");
 }
 
@@ -242,7 +303,8 @@ const calculatePriceWithTaxDecl: FunctionDeclaration = {
       },
       extra_discount_percent: {
         type: Type.NUMBER,
-        description: "Optional extra discount percentage (0 to 100) applied before GST.",
+        description:
+          "Optional extra discount percentage (0 to 100) applied before GST.",
       },
     },
     required: ["item_ids"],
@@ -252,7 +314,7 @@ const calculatePriceWithTaxDecl: FunctionDeclaration = {
 const generateQuotationDecl: FunctionDeclaration = {
   name: "generate_quotation",
   description:
-    "Generate an official Markdown quotation receipt, log it to quotes_log.csv, and publish it for customer download. Only call after obtaining customer_name and customer_phone.",
+    "Generate an official quotation document, log it to quotes_log.csv with Pending Approval status, and display it directly in the Customer Quotation panel. Only call after obtaining customer_name and customer_phone.",
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -271,7 +333,8 @@ const generateQuotationDecl: FunctionDeclaration = {
       },
       extra_discount_percent: {
         type: Type.NUMBER,
-        description: "Optional extra discount percentage (0 to 100) before GST.",
+        description:
+          "Optional extra discount percentage (0 to 100) before GST.",
       },
     },
     required: ["customer_name", "customer_phone", "item_ids"],
@@ -302,6 +365,7 @@ async function startServer(): Promise<void> {
 
   // Public Store Status (NO buy_price, margin_percent, or defaultMarginPercent)
   app.get("/api/store/public", (_req, res) => {
+    const catalogItems = getAllPublicCatalogItems(inventoryRecords, storeConfig);
     res.json({
       storeName: storeConfig.storeName,
       storeLocationGstin: storeConfig.storeLocationGstin,
@@ -310,26 +374,81 @@ async function startServer(): Promise<void> {
       onDemandAdvancePercent: storeConfig.onDemandAdvancePercent,
       hasDataset: inventoryRecords.length > 0,
       itemCount: inventoryRecords.length,
+      catalogItems,
       latestQuote,
     });
   });
 
-  // Download generated quotation .md
-  app.get("/api/quotes/:quoteId/download", (req, res) => {
+  // View formatted HTML quotation document (no .md)
+  app.get("/api/quotes/:quoteId/document", (req, res) => {
     const rawId = String(req.params.quoteId ?? "");
     const safeId = rawId.replace(/[^A-Za-z0-9_-]/g, "");
     if (!safeId || safeId !== rawId) {
       res.status(400).json({ error: "Invalid quote ID." });
       return;
     }
-    const targetPath = path.join(QUOTES_DIR, `${safeId}.md`);
+    const targetPath = path.join(QUOTES_DIR, `${safeId}.html`);
     if (!fs.existsSync(targetPath)) {
-      res.status(404).json({ error: "Quotation file not found." });
+      res.status(404).json({ error: "Quotation document not found." });
       return;
     }
-    res.setHeader("Content-Type", "text/markdown; charset=utf-8");
-    res.setHeader("Content-Disposition", `attachment; filename="${safeId}.md"`);
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.send(fs.readFileSync(targetPath, "utf-8"));
+  });
+
+  // Customer Payment Endpoint — strictly requires Vendor Approval first
+  app.post("/api/quotes/:quoteId/pay", (req, res) => {
+    const rawId = String(req.params.quoteId ?? "");
+    const safeId = rawId.replace(/[^A-Za-z0-9_-]/g, "");
+    if (!safeId || safeId !== rawId) {
+      res.status(400).json({ error: "Invalid quote ID." });
+      return;
+    }
+
+    const doc = quotesById.get(safeId);
+    if (!doc) {
+      res.status(404).json({ error: "Quotation not found." });
+      return;
+    }
+
+    if (!canProceedToPayment(doc.status)) {
+      res.status(403).json({
+        error:
+          doc.status === "Paid"
+            ? "This order has already been paid."
+            : doc.status === "Rejected"
+              ? "This order was declined by the vendor."
+              : "Vendor approval is required before proceeding with payment.",
+      });
+      return;
+    }
+
+    const paymentMethod = String(req.body?.paymentMethod ?? "").trim();
+    if (!paymentMethod) {
+      res.status(400).json({ error: "Please select a payment method." });
+      return;
+    }
+
+    const stamp = nowFormatted();
+    const paymentRef = `PAY-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+
+    doc.status = "Paid";
+    doc.paymentMethod = paymentMethod;
+    doc.paymentRef = paymentRef;
+    doc.paidAt = stamp.fullStr;
+
+    writeQuoteHtmlDocument(doc);
+    updateQuoteLogStatus(safeId, {
+      status: "Paid",
+      payment_ref: paymentRef,
+      paid_at: stamp.fullStr,
+    });
+
+    if (latestQuote?.quoteId === safeId) {
+      latestQuote = { ...doc };
+    }
+
+    res.json({ quote: doc });
   });
 
   // Customer AI Advisor Chat endpoint
@@ -361,27 +480,58 @@ async function startServer(): Promise<void> {
       }));
     contents.push({ role: "user", parts: [{ text: message }] });
 
+    const matchedMap = new Map<string, PublicInventoryItem>();
+
+    async function callModelWithRetry(chatContents: Content[]) {
+      const models = ["gemini-3.1-flash-lite", MODEL_NAME];
+      let lastErr: unknown;
+      for (const model of models) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            return await ai!.models.generateContent({
+              model,
+              contents: chatContents,
+              config: {
+                systemInstruction: buildSystemInstruction(),
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                tools: [
+                  {
+                    functionDeclarations: [
+                      searchDatasetDecl,
+                      calculatePriceWithTaxDecl,
+                      generateQuotationDecl,
+                    ],
+                  },
+                ],
+              },
+            });
+          } catch (err) {
+            lastErr = err;
+            const msg = err instanceof Error ? err.message : String(err);
+            const isTransient =
+              msg.includes("503") ||
+              msg.includes("UNAVAILABLE") ||
+              msg.includes("429") ||
+              msg.includes("RESOURCE_EXHAUSTED");
+            if (!isTransient) {
+              throw err;
+            }
+            await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+          }
+        }
+      }
+      throw lastErr;
+    }
+
     try {
-      let response = await ai.models.generateContent({
-        model: MODEL_NAME,
-        contents,
-        config: {
-          systemInstruction: buildSystemInstruction(),
-          tools: [
-            {
-              functionDeclarations: [
-                searchDatasetDecl,
-                calculatePriceWithTaxDecl,
-                generateQuotationDecl,
-              ],
-            },
-          ],
-          temperature: 0.3,
-        },
-      });
+      let response = await callModelWithRetry(contents);
 
       let turns = 0;
-      while (response.functionCalls && response.functionCalls.length > 0 && turns < 8) {
+      while (
+        response.functionCalls &&
+        response.functionCalls.length > 0 &&
+        turns < 8
+      ) {
         turns++;
         const modelContent = response.candidates?.[0]?.content;
         if (modelContent) {
@@ -395,14 +545,22 @@ async function startServer(): Promise<void> {
           let output: unknown;
 
           if (fnName === "search_dataset") {
-            output = searchDataset(inventoryRecords, storeConfig, {
+            const searchResult = searchDataset(inventoryRecords, storeConfig, {
               category:
                 typeof args.category === "string" ? args.category : undefined,
               max_budget:
-                args.max_budget !== undefined ? Number(args.max_budget) : undefined,
+                args.max_budget !== undefined
+                  ? Number(args.max_budget)
+                  : undefined,
               keyword:
                 typeof args.keyword === "string" ? args.keyword : undefined,
             });
+            for (const item of searchResult.items) {
+              if (!matchedMap.has(item.item_id)) {
+                matchedMap.set(item.item_id, item);
+              }
+            }
+            output = searchResult;
           } else if (fnName === "calculate_price_with_tax") {
             output = calculatePriceWithTax(inventoryRecords, storeConfig, {
               item_ids: Array.isArray(args.item_ids)
@@ -445,30 +603,46 @@ async function startServer(): Promise<void> {
         }
 
         contents.push({ role: "user", parts: fnParts });
-
-        response = await ai.models.generateContent({
-          model: MODEL_NAME,
-          contents,
-          config: {
-            systemInstruction: buildSystemInstruction(),
-            tools: [
-              {
-                functionDeclarations: [
-                  searchDatasetDecl,
-                  calculatePriceWithTaxDecl,
-                  generateQuotationDecl,
-                ],
-              },
-            ],
-            temperature: 0.3,
-          },
-        });
+        response = await callModelWithRetry(contents);
       }
 
       const replyText =
         response.text?.trim() ||
         "I processed your request. Please let me know how else I can assist.";
-      res.json({ reply: replyText, latestQuote });
+
+      const matchedOptions = findSameSpecificationMatches(
+        inventoryRecords,
+        storeConfig,
+        {
+          queryText: message,
+          seedItems: Array.from(matchedMap.values()),
+        }
+      );
+
+      let suggestedActions: string[] = [];
+      if (inventoryRecords.length > 0) {
+        if (matchedOptions.length > 0) {
+          suggestedActions = [
+            `Calculate GST total for ${matchedOptions[0].item_id}`,
+            `Generate official quotation for ${matchedOptions[0].model_name}`,
+            "Compare top options side by side",
+            "Show compatible SSD & RAM upgrades",
+          ];
+        } else {
+          suggestedActions = [
+            "Show available laptops in catalog",
+            "Show custom PC components",
+            "Show SSD & RAM upgrade options",
+          ];
+        }
+      }
+
+      res.json({
+        reply: replyText,
+        latestQuote,
+        matchedOptions,
+        suggestedActions,
+      });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       res.status(502).json({ error: `Gemini API error: ${errMsg}` });
@@ -479,7 +653,9 @@ async function startServer(): Promise<void> {
   app.post("/api/admin/unlock", (req, res) => {
     const pin = String(req.body?.pin ?? "").trim();
     if (pin !== ADMIN_PIN) {
-      res.status(401).json({ unlocked: false, error: "Invalid PIN. Please try again." });
+      res
+        .status(401)
+        .json({ unlocked: false, error: "Invalid PIN. Please try again." });
       return;
     }
     const token = crypto.randomBytes(24).toString("hex");
@@ -511,9 +687,15 @@ async function startServer(): Promise<void> {
     storeConfig = {
       storeName: String(body.storeName ?? "").trim(),
       storeLocationGstin: String(body.storeLocationGstin ?? "").trim(),
-      defaultMarginPercent: Math.max(0, Number(body.defaultMarginPercent ?? 10) || 0),
+      defaultMarginPercent: Math.max(
+        0,
+        Number(body.defaultMarginPercent ?? 10) || 0
+      ),
       gstRatePercent: Math.max(0, Number(body.gstRatePercent ?? 18) || 0),
-      quoteValidityDays: Math.max(1, Math.floor(Number(body.quoteValidityDays ?? 3) || 1)),
+      quoteValidityDays: Math.max(
+        1,
+        Math.floor(Number(body.quoteValidityDays ?? 3) || 1)
+      ),
       onDemandAdvancePercent: Math.min(
         100,
         Math.max(0, Number(body.onDemandAdvancePercent ?? 20) || 0)
@@ -530,52 +712,62 @@ async function startServer(): Promise<void> {
   });
 
   // Upload Inventory Dataset .csv or .xlsx (protected)
-  app.post("/api/admin/upload", requireAdmin, upload.single("file"), (req, res) => {
-    const file = req.file;
-    if (!file) {
-      res.status(400).json({ error: "No dataset file uploaded." });
-      return;
-    }
-
-    const ext = path.extname(file.originalname).toLowerCase();
-    if (![".csv", ".xlsx", ".xls"].includes(ext)) {
-      res.status(400).json({
-        error: `Unsupported file extension '${ext}'. Upload a .csv or .xlsx file.`,
-      });
-      return;
-    }
-
-    try {
-      const workbook = XLSX.read(file.buffer, { type: "buffer" });
-      const firstSheetName = workbook.SheetNames[0];
-      if (!firstSheetName) {
-        res.status(400).json({ error: "Uploaded spreadsheet contains no sheets." });
-        return;
-      }
-      const worksheet = workbook.Sheets[firstSheetName];
-      const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(worksheet, {
-        defval: "",
-      });
-
-      const parsed = parseRawInventoryRows(rawRows);
-      if (parsed.error) {
-        res.status(400).json({ error: parsed.error });
+  app.post(
+    "/api/admin/upload",
+    requireAdmin,
+    upload.single("file"),
+    (req, res) => {
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: "No dataset file uploaded." });
         return;
       }
 
-      inventoryRecords = parsed.records;
-      res.json({
-        message: `Loaded ${inventoryRecords.length} item(s) from ${file.originalname}.`,
-        inventory: toAdminInventoryItems(
-          inventoryRecords,
-          storeConfig.defaultMarginPercent
-        ),
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(400).json({ error: `Failed to parse dataset: ${msg}` });
+      const ext = path.extname(file.originalname).toLowerCase();
+      if (![".csv", ".xlsx", ".xls"].includes(ext)) {
+        res.status(400).json({
+          error: `Unsupported file extension '${ext}'. Upload a .csv or .xlsx file.`,
+        });
+        return;
+      }
+
+      try {
+        const workbook = XLSX.read(file.buffer, { type: "buffer" });
+        const firstSheetName = workbook.SheetNames[0];
+        if (!firstSheetName) {
+          res
+            .status(400)
+            .json({ error: "Uploaded spreadsheet contains no sheets." });
+          return;
+        }
+        const worksheet = workbook.Sheets[firstSheetName];
+        const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(
+          worksheet,
+          {
+            defval: "",
+          }
+        );
+
+        const parsed = parseRawInventoryRows(rawRows);
+        if (parsed.error) {
+          res.status(400).json({ error: parsed.error });
+          return;
+        }
+
+        inventoryRecords = parsed.records;
+        res.json({
+          message: `Loaded ${inventoryRecords.length} item(s) from ${file.originalname}.`,
+          inventory: toAdminInventoryItems(
+            inventoryRecords,
+            storeConfig.defaultMarginPercent
+          ),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        res.status(400).json({ error: `Failed to parse dataset: ${msg}` });
+      }
     }
-  });
+  );
 
   // Download 1-row CSV header template
   app.get("/api/admin/template", (_req, res) => {
@@ -584,12 +776,81 @@ async function startServer(): Promise<void> {
       "Content-Disposition",
       'attachment; filename="inventory_template.csv"'
     );
-    res.send("item_id,category,model_name,specs,buy_price,margin_percent,stock_status\n");
+    res.send(
+      "item_id,category,model_name,specs,buy_price,margin_percent,stock_status\n"
+    );
   });
 
   // Refresh Quotes Log (protected)
   app.get("/api/admin/quotes", requireAdmin, (_req, res) => {
     res.json({ quotes: readQuotesLog() });
+  });
+
+  // Vendor Approves Order (protected)
+  app.post("/api/admin/quotes/:quoteId/approve", requireAdmin, (req, res) => {
+    const rawId = String(req.params.quoteId ?? "");
+    const safeId = rawId.replace(/[^A-Za-z0-9_-]/g, "");
+    if (!safeId || safeId !== rawId) {
+      res.status(400).json({ error: "Invalid quote ID." });
+      return;
+    }
+
+    const stamp = nowFormatted();
+    const doc = quotesById.get(safeId);
+    if (doc) {
+      if (doc.status === "Paid") {
+        res.status(400).json({ error: "Order is already paid." });
+        return;
+      }
+      doc.status = "Approved";
+      doc.approvedAt = stamp.fullStr;
+      writeQuoteHtmlDocument(doc);
+      if (latestQuote?.quoteId === safeId) {
+        latestQuote = { ...doc };
+      }
+    }
+
+    const updated = updateQuoteLogStatus(safeId, {
+      status: "Approved",
+      approved_at: stamp.fullStr,
+    });
+    if (!updated && !doc) {
+      res.status(404).json({ error: "Quote not found." });
+      return;
+    }
+
+    res.json({ quotes: readQuotesLog(), latestQuote });
+  });
+
+  // Vendor Declines Order (protected)
+  app.post("/api/admin/quotes/:quoteId/reject", requireAdmin, (req, res) => {
+    const rawId = String(req.params.quoteId ?? "");
+    const safeId = rawId.replace(/[^A-Za-z0-9_-]/g, "");
+    if (!safeId || safeId !== rawId) {
+      res.status(400).json({ error: "Invalid quote ID." });
+      return;
+    }
+
+    const doc = quotesById.get(safeId);
+    if (doc) {
+      if (doc.status === "Paid") {
+        res.status(400).json({ error: "Cannot decline a paid order." });
+        return;
+      }
+      doc.status = "Rejected";
+      writeQuoteHtmlDocument(doc);
+      if (latestQuote?.quoteId === safeId) {
+        latestQuote = { ...doc };
+      }
+    }
+
+    const updated = updateQuoteLogStatus(safeId, { status: "Rejected" });
+    if (!updated && !doc) {
+      res.status(404).json({ error: "Quote not found." });
+      return;
+    }
+
+    res.json({ quotes: readQuotesLog(), latestQuote });
   });
 
   // Vite middleware in dev; static dist in production
