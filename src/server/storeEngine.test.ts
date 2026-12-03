@@ -11,6 +11,7 @@ import {
   findSameSpecificationMatches,
   formatQuoteLogRowCsv,
   getAllPublicCatalogItems,
+  isQuoteVisibleToCustomer,
   inferSearchConstraints,
   parseQuotesLogCsv,
   parseRawInventoryRows,
@@ -154,6 +155,10 @@ test("buildQuotationDocumentData and HTML omit buy_price and margin_percent and 
   assert.equal(canProceedToPayment("Approved"), true);
   assert.equal(canProceedToPayment("Rejected"), false);
   assert.equal(canProceedToPayment("Paid"), false);
+  assert.equal(isQuoteVisibleToCustomer(doc), true);
+
+  const paidDoc = { ...doc, status: "Paid" as const };
+  assert.equal(isQuoteVisibleToCustomer(paidDoc), false);
 
   const html = buildQuotationDocumentHtml(doc);
   assert.ok(html.includes("Deccan Systems"));

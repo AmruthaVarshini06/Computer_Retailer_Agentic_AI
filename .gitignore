@@ -5,7 +5,15 @@ coverage/
 .DS_Store
 *.log
 .env*
+!.env.example
 .env.example
 __pycache__/
 /inventory_data.csv
 /.inventory_data.csv.*.tmp
+retail.db
+retail.db-shm
+retail.db-wal
+/customer-pdfs/
+/quotes/*.html
+/quotes/*.md
+/quotes_log.csv

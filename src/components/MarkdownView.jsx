@@ -1,12 +1,9 @@
-import React from "react";
-
-function renderInlineFormatting(text: string): React.ReactNode[] {
-  const parts: React.ReactNode[] = [];
+function renderInlineFormatting(text) {
+  const parts = [];
   const tokenRegex = /(\*\*[^*]+\*\*|`[^`]+`)/g;
   let lastIndex = 0;
-  let match: RegExpExecArray | null;
+  let match;
   let keyIdx = 0;
-
   while ((match = tokenRegex.exec(text)) !== null) {
     if (match.index > lastIndex) {
       parts.push(text.slice(lastIndex, match.index));
@@ -30,47 +27,30 @@ function renderInlineFormatting(text: string): React.ReactNode[] {
     }
     lastIndex = tokenRegex.lastIndex;
   }
-
   if (lastIndex < text.length) {
     parts.push(text.slice(lastIndex));
   }
   return parts;
 }
-
-function isTableSeparator(line: string): boolean {
+function isTableSeparator(line) {
   const trimmed = line.trim();
   return /^\|[\s:-]+(\|[\s:-]+)+\|?$/.test(trimmed);
 }
-
-function parseTableRow(line: string): string[] {
-  return line
-    .trim()
-    .replace(/^\|/, "")
-    .replace(/\|$/, "")
-    .split("|")
-    .map((cell) => cell.trim());
+function parseTableRow(line) {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
 }
-
-interface MarkdownViewProps {
-  content: string;
-  compact?: boolean;
-}
-
-export function MarkdownView({ content, compact = false }: MarkdownViewProps) {
+function MarkdownView({ content, compact = false }) {
   const lines = content.split(/\r?\n/);
-  const blocks: React.ReactNode[] = [];
+  const blocks = [];
   let i = 0;
   let blockKey = 0;
-
   while (i < lines.length) {
     const line = lines[i];
     const trimmed = line.trim();
-
     if (!trimmed) {
       i++;
       continue;
     }
-
     if (trimmed === "---") {
       blocks.push(
         <hr key={`hr-${blockKey++}`} className="my-3 border-slate-200" />
@@ -78,7 +58,6 @@ export function MarkdownView({ content, compact = false }: MarkdownViewProps) {
       i++;
       continue;
     }
-
     if (trimmed.startsWith("# ")) {
       blocks.push(
         <h2
@@ -91,7 +70,6 @@ export function MarkdownView({ content, compact = false }: MarkdownViewProps) {
       i++;
       continue;
     }
-
     if (trimmed.startsWith("## ") || trimmed.startsWith("### ")) {
       const text = trimmed.replace(/^#{2,3}\s+/, "");
       blocks.push(
@@ -105,20 +83,14 @@ export function MarkdownView({ content, compact = false }: MarkdownViewProps) {
       i++;
       continue;
     }
-
-    if (
-      trimmed.startsWith("|") &&
-      i + 1 < lines.length &&
-      isTableSeparator(lines[i + 1])
-    ) {
+    if (trimmed.startsWith("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
       const headers = parseTableRow(line);
       i += 2;
-      const rows: string[][] = [];
+      const rows = [];
       while (i < lines.length && lines[i].trim().startsWith("|")) {
         rows.push(parseTableRow(lines[i]));
         i++;
       }
-
       blocks.push(
         <div
           key={`tbl-${blockKey++}`}
@@ -127,38 +99,31 @@ export function MarkdownView({ content, compact = false }: MarkdownViewProps) {
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50">
-                {headers.map((h, idx) => (
-                  <th
-                    key={idx}
-                    className="px-3 py-2 font-semibold text-slate-700 whitespace-nowrap"
-                  >
+                {headers.map((h, idx) => <th
+          key={idx}
+          className="px-3 py-2 font-semibold text-slate-700 whitespace-nowrap"
+        >
                     {renderInlineFormatting(h)}
-                  </th>
-                ))}
+                  </th>)}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {rows.map((r, rIdx) => (
-                <tr key={rIdx} className="hover:bg-slate-50/70">
-                  {headers.map((_, cIdx) => (
-                    <td
-                      key={cIdx}
-                      className="px-3 py-2 text-slate-700 tabular-nums align-top"
-                    >
+              {rows.map((r, rIdx) => <tr key={rIdx} className="hover:bg-slate-50/70">
+                  {headers.map((_, cIdx) => <td
+          key={cIdx}
+          className="px-3 py-2 text-slate-700 tabular-nums align-top"
+        >
                       {renderInlineFormatting(r[cIdx] ?? "")}
-                    </td>
-                  ))}
-                </tr>
-              ))}
+                    </td>)}
+                </tr>)}
             </tbody>
           </table>
         </div>
       );
       continue;
     }
-
     if (/^[-*]\s+/.test(trimmed)) {
-      const items: string[] = [];
+      const items = [];
       while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
         items.push(lines[i].trim().replace(/^[-*]\s+/, ""));
         i++;
@@ -168,16 +133,13 @@ export function MarkdownView({ content, compact = false }: MarkdownViewProps) {
           key={`ul-${blockKey++}`}
           className="my-1.5 pl-5 list-disc space-y-1 text-slate-700"
         >
-          {items.map((item, idx) => (
-            <li key={idx}>{renderInlineFormatting(item)}</li>
-          ))}
+          {items.map((item, idx) => <li key={idx}>{renderInlineFormatting(item)}</li>)}
         </ul>
       );
       continue;
     }
-
     if (/^\d+\.\s+/.test(trimmed)) {
-      const items: string[] = [];
+      const items = [];
       while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
         items.push(lines[i].trim().replace(/^\d+\.\s+/, ""));
         i++;
@@ -187,14 +149,11 @@ export function MarkdownView({ content, compact = false }: MarkdownViewProps) {
           key={`ol-${blockKey++}`}
           className="my-1.5 pl-5 list-decimal space-y-1 text-slate-700"
         >
-          {items.map((item, idx) => (
-            <li key={idx}>{renderInlineFormatting(item)}</li>
-          ))}
+          {items.map((item, idx) => <li key={idx}>{renderInlineFormatting(item)}</li>)}
         </ol>
       );
       continue;
     }
-
     blocks.push(
       <p
         key={`p-${blockKey++}`}
@@ -205,6 +164,8 @@ export function MarkdownView({ content, compact = false }: MarkdownViewProps) {
     );
     i++;
   }
-
   return <div className="text-sm">{blocks}</div>;
 }
+export {
+  MarkdownView
+};

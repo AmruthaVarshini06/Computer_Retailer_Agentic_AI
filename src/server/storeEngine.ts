@@ -838,6 +838,12 @@ export function canProceedToPayment(status: QuoteStatus): boolean {
   return status === "Approved";
 }
 
+export function isQuoteVisibleToCustomer(
+  quote: QuotationDocumentData | null
+): boolean {
+  return quote !== null && quote.status !== "Paid";
+}
+
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
